@@ -79,11 +79,11 @@ official_step() {
   bash --noprofile --norc -e "$file"
 }
 
-entware_one() {
-  local variant="$1"
-  local output="$root/entware/$variant"
-  local sandbox="$root/container-$variant"
-  local cache="$root/entware-dl"
+entware_one() (
+  variant="$1"
+  output="$root/entware/$variant"
+  sandbox="$root/container-$variant"
+  cache="$root/entware-dl"
   mkdir -p "$output" "$sandbox"
   cd "$root/$variant"
   git rev-parse HEAD > "$output/commit.txt"
@@ -91,7 +91,7 @@ entware_one() {
 
   export RUNNER_TEMP="$sandbox" GITHUB_OUTPUT="$sandbox/official-output" RELEASE_TAG=""
   export FIRC_ARTIFACTS="$sandbox/firc-artifacts-$FIRC_TARGET"
-  local feed="$sandbox/firc-feed-$FIRC_TARGET"
+  feed="$sandbox/firc-feed-$FIRC_TARGET"
   official_step 'Prepare Entware package feed'
   /usr/bin/python3 "$driver" capture-hook "$feed/firc/Makefile"
   cp .build/entware-package.env "$output/package.env"
@@ -115,11 +115,11 @@ entware_one() {
     /bin/entrypoint
   official_step "Fail on warnings in firc's own code"
   official_step 'Collect and verify package'
-  local -a packages=(.build/firc_*.ipk)
+  packages=(.build/firc_*.ipk)
   [[ "${#packages[@]}" == 1 && -f "${packages[0]}" ]]
   cp "${packages[0]}" "$output/firc.ipk"
   cp "$FIRC_ARTIFACTS/fircd.unstripped" "$output/fircd.unstripped"
-}
+)
 
 entware() {
   local output="$root/entware"
