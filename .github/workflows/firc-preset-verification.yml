@@ -9,7 +9,7 @@ permissions:
 
 env:
   BASE_SHA: 379309d572220f17d7133d78c9d80f6d652bb5b0
-  CANDIDATE_SHA: 08e68c77fff9c60895deb5d4819e34d60029c0ed
+  CANDIDATE_SHA: e8cb393bf9b28c455eac637184ef20fc962b4c93
 
 jobs:
   backend:
