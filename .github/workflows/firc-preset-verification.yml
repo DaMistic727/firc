@@ -1,0 +1,67 @@
+name: FIRC preset verification
+
+on:
+  push:
+    branches: [ci/verify-url-085]
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: 79c179d7d1b9aca057c0be26909144166ebbb26b
+  CANDIDATE_SHA: 0a75246fcafbf1c7d618c29a1e15693500d25cd6
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the upstream backend test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-tidy cppcheck busybox-static libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev zlib1g-dev
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Run both trees on the same runner
+        run: bash tools/ci/preset-verification.sh backend
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: firc-backend-comparison
+          path: ${{ runner.temp }}/firc-verify/backend
+          if-no-files-found: error
+
+  entware:
+    name: Entware ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [mipsel-3.4_kn, aarch64-3.10_kn, mips-3.4_kn]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install the workflow reader
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml
+      - name: Build both trees with the same SDK and worker image
+        env:
+          FIRC_TARGET: ${{ matrix.target }}
+        run: bash tools/ci/preset-verification.sh entware
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: firc-entware-${{ matrix.target }}
+          path: ${{ runner.temp }}/firc-verify/entware
+          compression-level: 0
+          if-no-files-found: error
