@@ -9,7 +9,7 @@ permissions:
 
 env:
   BASE_SHA: 79c179d7d1b9aca057c0be26909144166ebbb26b
-  CANDIDATE_SHA: 59f9425
+  CANDIDATE_SHA: 59f9425 # sizes measured on this; later commits change tests only
   XRAY_VERSION: v26.11.9
 
 jobs:
@@ -29,6 +29,9 @@ jobs:
             iperf3 iproute2 iptables curl python3 unzip
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo modprobe -a nf_tables nft_compat xt_tcpudp iptable_filter || true
+          sudo modprobe -a nf_conntrack nf_nat iptable_nat ip6table_nat xt_mac xt_mark xt_connmark xt_conntrack xt_nat xt_MASQUERADE iptable_filter iptable_mangle ip6table_filter ip6table_mangle xt_multiport xt_connbytes xt_length xt_limit xt_string xt_NFLOG ipt_REJECT ip6t_REJECT || true
+          sudo modprobe nft_chain_nat || true
+          sudo modprobe -a ip_set ip_set_hash_net xt_set nfnetlink_log || true
           iperf3 --version | head -1
       - name: Fetch Xray-core (the VLESS nodes of the stand)
         run: |
@@ -86,6 +89,7 @@ jobs:
           if-no-files-found: ignore
 
   entware:
+    if: false # done in run 46260819285's sibling 46260818982; artifacts kept
     name: Entware ${{ matrix.target }}, upstream main and this branch
     runs-on: ubuntu-latest
     timeout-minutes: 120
