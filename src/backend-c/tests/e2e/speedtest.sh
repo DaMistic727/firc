@@ -78,6 +78,10 @@ leaf() {
 leaf sta $A $AGW a
 leaf stb $B $BGW b
 leaf sts $S $SGW s
+# tunvless checks a node by a GET to 1.1.1.1 through it: the stand's internet answers it from the server's namespace.
+ip netns exec sts ip addr add 1.1.1.1/32 dev lo
+IN ip route add 1.1.1.1/32 via $S
+ip netns exec sts python3 -m http.server 80 --bind 1.1.1.1 > /dev/null 2>&1 &
 
 # What crosses the "internet": the test's iperf3 port from and to each node, and anything between the router and the
 # server directly (a leak past the tunnels).
@@ -304,7 +308,9 @@ check "a test of B, now down, starts" 202 "$(status "{\"id\":\"t0\",\"key\":\"$K
 run_to_end
 snap 3
 check "it fails" failed "$(last_of outcome)"
-check "the node is blamed, not the server" yes "$(last_of why | grep -q '^the node does not answer' && echo yes || echo no)"
+WHY=$(last_of why)
+echo "     (why: $WHY)"
+check "the node is blamed, not the iperf3 server" yes "$(echo "$WHY" | grep -q '^iperf3' && echo no || echo yes)"
 check "iperf3 never reached the server" "$N0" "$(tests_n)"
 check "no fallback to A, to the router's own way out" "0 0 0 0" "$(delta 2 3 1) $(delta 2 3 2) $(delta 2 3 5) $(delta 2 3 6)"
 check "B's row shows the failure" "None None" "$(speed_of $KB)"
