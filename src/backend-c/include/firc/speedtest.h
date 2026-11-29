@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "firc/err.h"
 #include "firc/loop.h"
@@ -12,6 +13,12 @@
 #define FIRC_SPEEDTEST_DEV "fircspeed0"
 #define FIRC_SPEEDTEST_ADDR "203.0.113.254/32"
 #define FIRC_SPEEDTEST_SECONDS 10
+
+/* True for the test's own device: its coming and going is no network change for the rest of fircd. */
+static inline bool firc_speedtest_dev(const char *name)
+{
+    return name != NULL && strcmp(name, FIRC_SPEEDTEST_DEV) == 0;
+}
 #define FIRC_SPEEDTEST_WHY 120
 
 typedef enum {
