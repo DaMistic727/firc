@@ -1,0 +1,120 @@
+name: Speed test verification (CI only)
+
+on:
+  push:
+    branches: [ci/speedtest-verification]
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: 79c179d7d1b9aca057c0be26909144166ebbb26b
+  CANDIDATE_SHA: 59f9425
+  XRAY_VERSION: v26.11.9
+
+jobs:
+  integration:
+    name: Routing proof with real nodes, and idle cost
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcre2-dev libyaml-dev libmnl-dev libcjson-dev libcurl4-openssl-dev zlib1g-dev \
+            iperf3 iproute2 iptables curl python3 unzip
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo modprobe -a nf_tables nft_compat xt_tcpudp iptable_filter || true
+          iperf3 --version | head -1
+      - name: Fetch Xray-core (the VLESS nodes of the stand)
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          base="https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION"
+          curl -fsSL --retry 3 -o xray.zip "$base/Xray-linux-64.zip"
+          curl -fsSL --retry 3 -o xray.dgst "$base/Xray-linux-64.zip.dgst"
+          want=$(sed -n 's/^SHA2-256= *//p' xray.dgst | head -1)
+          test "$(sha256sum xray.zip | cut -d' ' -f1)" = "$want"
+          mkdir xray && unzip -q xray.zip -d xray
+          ./xray/xray version | head -1
+      - name: Build
+        working-directory: src/backend-c
+        run: |
+          make -C ../tunvless fetch
+          make -s CFLAGS_EXTRA=-Werror build/host/fircd
+          make -s -C ../tunvless
+      - name: The speed test end to end (fircd, tunvless, iperf3, Xray nodes in namespaces)
+        working-directory: src/backend-c
+        run: XRAY="$RUNNER_TEMP/xray/xray" sh tests/e2e/speedtest.sh 2>&1 | tee "$RUNNER_TEMP/speedtest-e2e.log"; exit "${PIPESTATUS[0]:-0}"
+        shell: bash
+      - name: Idle memory and CPU of fircd, upstream main and this branch
+        shell: bash
+        run: |
+          set -eu
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          make -s -C "$RUNNER_TEMP/base/src/backend-c" -j4 build/host/fircd
+          idle() {
+            T=$(mktemp -d); mkdir -p "$T/up" "$T/work"
+            printf '%s\n' 'configVersion: 0.7.0' 'app:' '  httpWeb: {enabled: false}' \
+              '  dnsProxy: {host: {address: "127.0.0.1", port: 13599}, upstream: {address: 127.0.0.1, port: 53}, disableRemap53: true}' \
+              '  link: []' > "$T/firc.conf"
+            unshare -Urmn sh -c "mount -t tmpfs tmpfs /run; ip link set lo up; \
+              mount -t overlay overlay -o lowerdir=/etc,upperdir=$T/up,workdir=$T/work /etc; mkdir -p /etc/firc; \
+              cp $T/firc.conf /etc/firc/firc.conf; FIRC_TUNNELS_CACHE_DIR=$T/cache FIRC_HWID_PATH=$T/hwid \
+              $1 --config /etc/firc/firc.conf > $T/log 2>&1 & p=\$!; sleep 10; \
+              t0=\$(awk '{print \$14+\$15}' /proc/\$p/stat); sleep 60; t1=\$(awk '{print \$14+\$15}' /proc/\$p/stat); \
+              echo \"$2 VmRSS=\$(awk '/VmRSS/{print \$2}' /proc/\$p/status) kB VmHWM=\$(awk '/VmHWM/{print \$2}' /proc/\$p/status) kB cpu_ticks_in_60s=\$((t1-t0))\"; \
+              kill \$p; wait \$p"
+          }
+          for round in 1 2 3; do
+            idle "$RUNNER_TEMP/base/src/backend-c/build/host/fircd" "upstream round $round"
+            idle "$PWD/src/backend-c/build/host/fircd" "branch   round $round"
+          done | tee "$RUNNER_TEMP/idle.txt"
+          ls -l "$RUNNER_TEMP/base/src/backend-c/build/host/fircd" src/backend-c/build/host/fircd | tee -a "$RUNNER_TEMP/idle.txt"
+          { echo '```'; cat "$RUNNER_TEMP/idle.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: speedtest-integration
+          path: |
+            ${{ runner.temp }}/speedtest-e2e.log
+            ${{ runner.temp }}/idle.txt
+          if-no-files-found: ignore
+
+  entware:
+    name: Entware ${{ matrix.target }}, upstream main and this branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [mipsel-3.4_kn, mips-3.4_kn, aarch64-3.10_kn]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install the workflow reader
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml
+      - name: Build both trees with the same SDK and worker image
+        env:
+          FIRC_TARGET: ${{ matrix.target }}
+        run: |
+          export CANDIDATE_SHA=$(git rev-parse "$CANDIDATE_SHA")
+          bash tools/ci/speedtest-verification.sh entware
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: firc-entware-${{ matrix.target }}
+          path: ${{ runner.temp }}/firc-verify/entware
+          compression-level: 0
+          if-no-files-found: error

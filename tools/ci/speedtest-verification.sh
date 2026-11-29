@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# CI only: builds upstream main and the speed test branch with the same SDK and worker, and compares the packages.
+set -euo pipefail
+
+self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+driver="$(dirname "$self")/speedtest-verification.py"
+root="$RUNNER_TEMP/firc-verify"
+
+prepare_trees() {
+  git merge-base --is-ancestor "$BASE_SHA" "$CANDIDATE_SHA"
+  git merge-base --is-ancestor "$CANDIDATE_SHA" HEAD
+  git worktree add --detach "$root/base" "$BASE_SHA"
+  git worktree add --detach "$root/candidate" "$CANDIDATE_SHA"
+}
+
+official_step() {
+  local name="$1" file="$RUNNER_TEMP/official-step.sh"
+  /usr/bin/python3 "$driver" official-step "$name" > "$file"
+  bash --noprofile --norc -e "$file"
+}
+
+entware_one() (
+  variant="$1"
+  output="$root/entware/$variant"
+  sandbox="$root/container-$variant"
+  cache="$root/entware-dl"
+  mkdir -p "$output" "$sandbox"
+  cd "$root/$variant"
+  git rev-parse HEAD > "$output/commit.txt"
+  cp "config/entware/$FIRC_TARGET.config" .config
+  export RUNNER_TEMP="$sandbox" GITHUB_OUTPUT="$sandbox/official-output" RELEASE_TAG=""
+  export FIRC_ARTIFACTS="$sandbox/firc-artifacts-$FIRC_TARGET"
+  feed="$sandbox/firc-feed-$FIRC_TARGET"
+  official_step 'Prepare Entware package feed'
+  /usr/bin/python3 "$driver" capture-hook "$feed/firc/Makefile"
+  cp .build/entware-package.env "$output/package.env"
+  node --version > "$output/node.txt"
+  npm --version >> "$output/node.txt"
+  /usr/bin/python3 "$driver" frontend-deps src/frontend/node_modules > "$output/frontend-deps.json"
+  du -sb src/frontend/dist | cut -f1 > "$output/frontend-dist.bytes"
+  rm -f "$cache"/firc-*
+  sudo chown -R 1000:1000 "$FIRC_ARTIFACTS" "$feed" "$cache"
+  trap 'sudo chown -R "$(id -u):$(id -g)" "$FIRC_ARTIFACTS" "$feed" "$cache"; if [[ -d "$FIRC_ARTIFACTS/logs" ]]; then cp -a "$FIRC_ARTIFACTS/logs" "$output/sdk-logs"; fi' EXIT
+  docker run --rm \
+    -v "$PWD/tools/ci/entware-sdk/build.sh:/bin/entrypoint:ro" \
+    -v "$cache:/builder/dl" \
+    -v "$FIRC_SDK:/sdk/sdk.tar.zst:ro" \
+    -v "$PWD/tools/ci/entware-sdk/feeds.conf:/sdk/feeds.conf:ro" \
+    -v "$FIRC_ARTIFACTS:/artifacts" \
+    -v "$feed:/feed" \
+    -w /builder \
+    "$FIRC_WORKER_ID" \
+    /bin/entrypoint
+  official_step "Fail on warnings in firc's own code"
+  official_step 'Collect and verify package'
+  packages=(.build/firc_*.ipk)
+  [[ "${#packages[@]}" == 1 && -f "${packages[0]}" ]]
+  cp "${packages[0]}" "$output/firc.ipk"
+  cp "${packages[0]}" "$output/"
+  cp "$FIRC_ARTIFACTS/fircd.unstripped" "$output/fircd.unstripped"
+)
+
+entware() {
+  local output="$root/entware"
+  local worker='ghcr.io/openwrt/buildbot/buildworker-v3.11.3:latest'
+  local sdk_release='v2026.10.19'
+  mkdir -p "$output" "$root/entware-dl"
+  git diff --exit-code "$BASE_SHA" "$CANDIDATE_SHA" -- \
+    Makefile config tools/ci/entware-package tools/ci/entware-sdk \
+    src/frontend/package-lock.json src/frontend/package.json src/tunvless
+  git fetch --no-tags https://github.com/hoaxisr/firc.git 'refs/tags/*:refs/tags/*'
+  prepare_trees
+  local sums="$root/base/tools/ci/entware-sdk/SHA256SUMS"
+  local sha asset
+  read -r sha asset < <(awk -v prefix="entware-sdk-${FIRC_TARGET%_kn}_" 'index($2, prefix)==1 {print $1, $2}' "$sums")
+  export FIRC_SDK="$root/$asset"
+  curl -fsSL --retry 3 -o "$FIRC_SDK" \
+    "https://github.com/ownik/entware-sdk/releases/download/$sdk_release/$asset"
+  printf '%s  %s\n' "$sha" "$FIRC_SDK" | sha256sum --check
+  docker pull "$worker"
+  export FIRC_WORKER_ID
+  FIRC_WORKER_ID="$(docker image inspect --format '{{.Id}}' "$worker")"
+  {
+    printf 'Target %s\nSDK %s %s %s\nWorker %s %s\n' "$FIRC_TARGET" "$sdk_release" "$asset" "$sha" "$worker" "$FIRC_WORKER_ID"
+    uname -a
+  } > "$output/environment.txt"
+  local variant result=0
+  for variant in base candidate; do
+    if ! bash "$self" entware-one "$variant" 2>&1 | tee "$output/$variant-build.log"; then
+      result=1
+    fi
+  done
+  if (( result != 0 )); then return "$result"; fi
+  /usr/bin/python3 "$driver" compare "$output" | tee "$output/comparison.md"
+  cat "$output/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+}
+
+case "${1:-}" in
+  entware) entware ;;
+  entware-one) entware_one "$2" ;;
+  *) printf 'Usage: %s entware\n' "$0" >&2; exit 2 ;;
+esac
