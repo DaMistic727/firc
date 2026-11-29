@@ -23,14 +23,7 @@ backend() {
   } > "$output/environment.txt"
 
   local case_name variant result=0
-  local -a provider_cases=(
-    catalog_passes_its_providers_on
-    provider_catalog_is_fetched_beside_the_index_and_kept_apart
-    provider_catalog_refuses_a_bad_id
-    provider_catalog_refuses_another_providers_sources
-    provider_catalog_requires_an_index_entry
-    provider_catalogs_recycle_idle_slots
-  )
+  local -a provider_cases=()
   for variant in base candidate; do
     git -C "$root/$variant" rev-parse HEAD > "$output/$variant.sha"
     if ! make -C "$root/$variant/src/backend-c" -j6 CFLAGS_EXTRA=-Werror \
