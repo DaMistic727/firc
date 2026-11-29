@@ -150,6 +150,11 @@ sleep 1
 cp /etc/firc/firc.conf "$W/firc.conf.before"
 FIRC_TUNVLESS_BIN="$TV/out/tunvless" "$BE/build/host/fircd" --config /etc/firc/firc.conf > "$W/fircd.log" 2>&1 &
 FP=$!
+i=0
+while [ $i -lt 50 ] && [ ! -S "$SOCK" ]; do sleep 0.2; i=$((i + 1)); done
+if [ ! -S "$SOCK" ]; then
+    echo "speedtest: fircd did not open $SOCK"; cat "$W/fircd.log"; fail=1; exit 1
+fi
 
 api() {
     if [ $# -ge 3 ]; then
@@ -182,7 +187,8 @@ run_to_end() {
     last=
     i=0
     while [ $i -lt 500 ]; do
-        ph=$(phase)
+        ph=$(phase 2>/dev/null)
+        [ -n "$ph" ] || { echo "speedtest: no answer from fircd"; tail -n 20 "$W/fircd.log"; return 1; }
         if [ "$ph" != "$last" ]; then
             echo "$ph" >> "$W/phases"
             [ "$ph" = upload ] && snap mid
@@ -258,7 +264,7 @@ check "B's row has a download and an upload" yes \
 server_tests "$W/srv.json" > "$W/tests"
 # catches: the test leaving through the active node, the router itself, or in one direction only
 check "the iperf3 server saw two tests, both from node B: download first, then upload" "$B 1 $B 0" \
-    "$(awk '{ printf "%s%s %s", NR > 1 ? " " : "", $1, $2 }' "$W/tests")"
+    "$(awk '{ printf "%s%s %s", (NR > 1 ? " " : ""), $1, $2 }' "$W/tests")"
 DOWN=$(echo "$SB" | cut -d' ' -f1)
 UP=$(echo "$SB" | cut -d' ' -f2)
 SRV_DOWN=$(sed -n 1p "$W/tests" | cut -d' ' -f3)

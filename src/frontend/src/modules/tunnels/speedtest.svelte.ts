@@ -40,6 +40,7 @@ const SAID: Record<string, () => string> = {
   "iperf3 is not in the Entware package lists": () =>
     t("iperf3 is not in the Entware package lists"),
   "opkg did not finish in time": () => t("opkg did not finish in time"),
+  "opkg finished, but iperf3 is not there": () => t("opkg finished, but iperf3 is not there"),
   "the node did not come up in time": () => t("The node did not come up in time"),
   "the node did not start": () => t("The node did not start"),
   "iperf3 did not finish in time": () => t("iperf3 did not finish in time"),

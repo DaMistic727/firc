@@ -280,7 +280,7 @@ TEST the_receiver_total_of_the_asked_direction_is_the_speed(void)
 
     const char cut[] = "{\n\t\"start\":\t{\"test_start\": {\"reverse\": 1}},\n\t\"end\":\t{\"sum_rec";
     ASSERT_FALSE(firc_speedtest_parse(cut, strlen(cut), true, &mbps, why, sizeof why));
-    ASSERT_STR_EQ("iperf3: \t\"end\":\t{\"sum_rec", why);
+    ASSERT_STR_EQ("iperf3:  \"end\": {\"sum_rec", why); /* control characters become spaces */
 
     const char text[] = "iperf3: unrecognized option '--bind-dev'\nUsage: iperf3 [-s|-c host]\n";
     ASSERT_FALSE(firc_speedtest_parse(text, strlen(text), true, &mbps, why, sizeof why));
@@ -625,7 +625,7 @@ TEST iperf3_installs_with_opkg_and_says_why_not(void)
     } cases[] = {
         {"nospace", "not enough free space for iperf3"},
         {"offline", "the Entware repository cannot be reached"},
-        {"quiet", "opkg exited with 0: "},
+        {"quiet", "opkg finished, but iperf3 is not there"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         unlink(g_fx.iperf3);

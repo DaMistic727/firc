@@ -901,7 +901,9 @@ static void op_judge(firc_speedtest_t *s, int status)
         FIRC_INFO("speedtest: iperf3 installed");
         return;
     }
-    if (said(tail, "no space left") || said(tail, "only have") || said(tail, "insufficient")) {
+    if (exit_code(status) == 0) {
+        snprintf(s->op_why, sizeof s->op_why, "opkg finished, but iperf3 is not there");
+    } else if (said(tail, "no space left") || said(tail, "only have") || said(tail, "insufficient")) {
         snprintf(s->op_why, sizeof s->op_why, "not enough free space for iperf3");
     } else if (said(tail, "could not lock") || said(tail, "opkg.lock")) {
         snprintf(s->op_why, sizeof s->op_why, "another opkg is running; try again later");

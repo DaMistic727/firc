@@ -1119,5 +1119,6 @@
   "Measuring the upload…": "Измеряется отдача…",
   "{ago} ago via {server}": "{ago} назад, сервер {server}",
   "↑ Upload": "↑ Отдача",
-  "↓ Download": "↓ Загрузка"
+  "↓ Download": "↓ Загрузка",
+  "opkg finished, but iperf3 is not there": "opkg завершился, но iperf3 не появился"
 }
