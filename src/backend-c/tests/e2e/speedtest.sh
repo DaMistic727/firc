@@ -359,5 +359,23 @@ i=0
 while [ $i -lt 100 ] && [ "$(active 2>/dev/null)" != A ]; do sleep 0.2; i=$((i + 1)); done
 check "after a restart of fircd no result is left" "none none" "$(speed_of $KA) $(speed_of $KB)"
 
+# 6. fircd killed outright in the middle of a test: the test tunnel goes with it (its parent-death signal), the device
+# with the tunnel, and iperf3, whose socket is bound to that device, ends on its own; nothing leaves another way.
+sleep 3
+snap 8
+check "a test of B starts before the crash" 202 "$(status "{\"id\":\"t0\",\"key\":\"$KB\"}")"
+i=0
+while [ $i -lt 100 ] && [ "$(phase)" != download ]; do sleep 0.2; i=$((i + 1)); done
+kill -9 "$FP"; wait "$FP" 2>/dev/null; FP=
+i=0
+while [ $i -lt 25 ] && ip link show fircspeed0 > /dev/null 2>&1; do sleep 0.2; i=$((i + 1)); done
+check "fircspeed0 is gone within 5 s of fircd's death" 1 "$(ip link show fircspeed0 > /dev/null 2>&1; echo $?)"
+check "the test tunnel is gone" "" "$(tv_pid fircspeed0)"
+i=0
+while [ $i -lt 100 ] && [ "$(leftovers)" != 0 ]; do sleep 0.2; i=$((i + 1)); done
+check "iperf3 ends on its own within 20 s" 0 "$(leftovers)"
+snap 9
+check "nothing of it through A or around the tunnels" "0 0 0 0" "$(delta 8 9 1) $(delta 8 9 2) $(delta 8 9 5) $(delta 8 9 6)"
+
 echo "speedtest: $pass passed, $fail failed"
 [ "$fail" = 0 ]
