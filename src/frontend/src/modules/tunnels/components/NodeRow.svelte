@@ -234,7 +234,7 @@
 <style>
   .node {
     display: grid;
-    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.4fr) minmax(0, 2fr) 13rem 8.5rem 4rem;
+    grid-template-columns: 1.5rem minmax(0, 3fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 13rem 7rem 4rem;
     align-items: center;
     gap: 0.5rem;
     padding: 0.35rem 0.6rem;

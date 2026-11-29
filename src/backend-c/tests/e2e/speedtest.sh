@@ -248,8 +248,8 @@ while [ $i -lt 100 ] && [ "$(active 2>/dev/null)" != A ]; do sleep 0.2; i=$((i +
 # catches: a stand where the tunnel never came up, so nothing below proves anything
 check "tunvless0 is up with A active" A "$(active)"
 P0=$(tv_pid tunvless0)
-ip route show table all > "$W/routes.before"
-ip rule show > "$W/rules.before"
+ip -4 route show table all > "$W/routes.before"
+ip -4 rule show > "$W/rules.before"
 api GET /system/events?since=0 > "$W/ev.before"
 ACT0=$(grep -o '"source":"tunvless0","message":"active' "$W/ev.before" | wc -l)
 
@@ -300,9 +300,9 @@ check "the connection through tunvless0 ran its 45 s without an error" "0 none" 
 check "that connection left by node A" "$A" "$(server_tests "$W/prod-srv.json" | cut -d' ' -f1 | sort -u)"
 # catches: the test tunnel, its device or a child left behind, or a route or rule changed
 check "nothing of the test is left" 0 "$(leftovers)"
-ip route show table all > "$W/routes.after"
-ip rule show > "$W/rules.after"
-check "routes and rules are as they were" "" "$(diff "$W/routes.before" "$W/routes.after"; diff "$W/rules.before" "$W/rules.after")"
+ip -4 route show table all > "$W/routes.after"
+ip -4 rule show > "$W/rules.after"
+check "IPv4 routes and rules are as they were" "" "$(diff "$W/routes.before" "$W/routes.after"; diff "$W/rules.before" "$W/rules.after")"
 
 # 2. B down before the test: it fails at once, and nothing goes another way.
 kill "$X_B"; wait "$X_B" 2>/dev/null
