@@ -60,7 +60,7 @@ struct firc_speedtest {
     uint16_t port;
     child_t tv, ip;
     firc_tun_lines_t lines;
-    bool ready, up, cancelled, stale;
+    bool ready, up, cancelled, stale, node_down;
     char tv_why[FIRC_SPEEDTEST_WHY];
     int deadline, tv_poll, ip_poll;
     int64_t ended_ms;
@@ -486,6 +486,7 @@ static void tv_line(const char *line, size_t len, void *ud)
             put_why(s->tv_why, sizeof s->tv_why, "the node does not answer: ",
                     ev.why[0] != 0 ? ev.why : "no answer", sizeof ev.why);
             s->up = false;
+            s->node_down = true;
             if (s->phase == FIRC_ST_PREPARING) {
                 memcpy(s->cur.down.why, s->tv_why, sizeof s->tv_why);
                 conclude(s);
@@ -687,6 +688,12 @@ static void conclude(firc_speedtest_t *s)
     free(s->ip.buf);
     s->ip.buf = NULL;
     firc_st_result_t *r = &s->cur;
+    /* A single node is up before its first check: when it then reported itself down and nothing was measured,
+       iperf3's failure is the node's. */
+    if (!r->down.ok && !r->up.ok && s->node_down) {
+        memcpy(r->down.why, s->tv_why, sizeof r->down.why);
+        memcpy(r->up.why, s->tv_why, sizeof r->up.why);
+    }
     if (!r->down.ok && !r->up.ok && r->up.why[0] == 0) {
         memcpy(r->up.why, r->down.why, sizeof r->up.why);
     }
@@ -799,7 +806,7 @@ firc_err_t firc_speedtest_start(firc_speedtest_t *s, const firc_st_job_t *j)
     }
     argv[a] = NULL;
     memset(&s->lines, 0, sizeof s->lines);
-    s->ready = s->up = s->cancelled = s->stale = false;
+    s->ready = s->up = s->cancelled = s->stale = s->node_down = false;
     s->tv_why[0] = 0;
     int rc = spawn(argv, in, len + 2, &s->tv.pid, &s->tv.fd);
     free(in);

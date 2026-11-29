@@ -30,6 +30,7 @@ R=10.80.0.2 RGW=10.80.0.1
 A=10.81.0.2 AGW=10.81.0.1
 B=10.82.0.2 BGW=10.82.0.1
 S=10.83.0.2 SGW=10.83.0.1
+SV=1.0.0.1
 KA=0000000a:A KB=0000000b:B
 SOCK=/run/firc/firc.sock
 W=$(mktemp -d)
@@ -81,20 +82,23 @@ leaf sts $S $SGW s
 # tunvless checks a node by a GET to 1.1.1.1 through it: the stand's internet answers it from the server's namespace.
 ip netns exec sts ip addr add 1.1.1.1/32 dev lo
 IN ip route add 1.1.1.1/32 via $S
+# the iperf3 server on a public address too: Xray's freedom outbound does not dial private ones
+ip netns exec sts ip addr add $SV/32 dev lo
+IN ip route add $SV/32 via $S
 ip netns exec sts python3 -m http.server 80 --bind 1.1.1.1 > /dev/null 2>&1 &
 
 # What crosses the "internet": the test's iperf3 port from and to each node, and anything between the router and the
 # server directly (a leak past the tunnels).
-for r in "-s $S -d $A -p tcp --sport 5201" "-s $A -d $S -p tcp --dport 5201" \
-         "-s $S -d $B -p tcp --sport 5201" "-s $B -d $S -p tcp --dport 5201" \
-         "-s $R -d $S" "-s $S -d $R"; do
+for r in "-s $SV -d $A -p tcp --sport 5201" "-s $A -d $SV -p tcp --dport 5201" \
+         "-s $SV -d $B -p tcp --sport 5201" "-s $B -d $SV -p tcp --dport 5201" \
+         "-s $R -d $SV" "-s $SV -d $R"; do
     # shellcheck disable=SC2086
     IN iptables -A FORWARD $r -j ACCEPT || { echo "speedtest: iptables refused a counter — skipped"; exit 0; }
 done
 ctr() { IN iptables -nvxL FORWARD | awk -v s="$1" -v d="$2" -v x="${3:-}" '$8 == s && $9 == d && (x == "" || index($0, x)) { print $2; exit }'; }
 snap() {
-    printf '%s %s %s %s %s %s\n' "$(ctr $S $A spt:5201)" "$(ctr $A $S dpt:5201)" "$(ctr $S $B spt:5201)" \
-        "$(ctr $B $S dpt:5201)" "$(ctr $R $S)" "$(ctr $S $R)" > "$W/ctr.$1"
+    printf '%s %s %s %s %s %s\n' "$(ctr $SV $A spt:5201)" "$(ctr $A $SV dpt:5201)" "$(ctr $SV $B spt:5201)" \
+        "$(ctr $B $SV dpt:5201)" "$(ctr $R $SV)" "$(ctr $SV $R)" > "$W/ctr.$1"
 }
 # field N of the difference between two snapshots: 1 srv>A, 2 A>srv, 3 srv>B, 4 B>srv, 5 router>srv, 6 srv>router
 delta() { paste -d ' ' "$W/ctr.$1" "$W/ctr.$2" | awk -v n="$3" '{ print $(n + 6) - $n }'; }
@@ -110,8 +114,8 @@ EOF
 }
 xray_up sta $A A
 xray_up stb $B B
-ip netns exec sts iperf3 -s -B $S -p 5201 -J --logfile "$W/srv.json" > /dev/null 2>&1 &
-ip netns exec sts iperf3 -s -B $S -p 5202 -J --logfile "$W/prod-srv.json" > /dev/null 2>&1 &
+ip netns exec sts iperf3 -s -B $SV -p 5201 -J --logfile "$W/srv.json" > /dev/null 2>&1 &
+ip netns exec sts iperf3 -s -B $SV -p 5202 -J --logfile "$W/prod-srv.json" > /dev/null 2>&1 &
 
 mkdir -p /etc/firc
 cat > /etc/firc/firc.conf <<EOF
@@ -132,7 +136,7 @@ app:
       chainPrefix: FIRC_
   link: []
   speedtest:
-    host: $S
+    host: $SV
     port: 5201
 EOF
 cat > /etc/firc/tunnels.yaml <<EOF
@@ -249,7 +253,7 @@ api GET /system/events?since=0 > "$W/ev.before"
 ACT0=$(grep -o '"source":"tunvless0","message":"active' "$W/ev.before" | wc -l)
 
 # 1. The reserve node B, while a connection through the active node A runs.
-iperf3 -c $S -p 5202 -4 --bind-dev tunvless0 -t 45 -b 2M -J > "$W/prod.json" 2>&1 &
+iperf3 -c $SV -p 5202 -4 --bind-dev tunvless0 -t 45 -b 2M -J > "$W/prod.json" 2>&1 &
 PROD=$!
 sleep 2
 snap 0
