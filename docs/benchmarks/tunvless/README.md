@@ -68,11 +68,14 @@ python3 -m unittest discover -s src/tunvless/tests/bench -v
 - HTTPS download checks the body length. HTTPS upload checks the received
   SHA-256 against the source payload. HTTPS duplex uses simultaneous uploads
   and downloads, one connection per direction per requested stream pair.
-  iperf3 uses its native bidirectional mode and counts receive bytes on each
-  side. Raw iperf3 has no inner TLS and therefore remains in the outer
+  iperf3 uses native bidirectional mode by default and counts receive bytes
+  on each side. The optional split mode is described below. Raw iperf3 has no inner TLS and therefore remains in the outer
   REALITY-encrypted path even with Vision configured.
 - Each repetition starts a fresh tunvless instance, warms up with a separate
-  transfer and measures application payload throughput. CPU per GiB uses the
+  transfer and measures application payload goodput over the client wall-clock
+  interval. For iperf3 this includes connection setup and results exchange.
+  The original iperf3 reports are retained for direction-specific timing.
+  CPU per GiB uses the
   sum of user and system CPU time consumed by tunvless. Its system CPU is also
   reported separately. Host system time and softirq are whole-host deltas.
   Client and server TCP retransmit counters cover traffic in their respective
@@ -176,6 +179,24 @@ and failure mechanism remain unconfirmed. Failed trials have no goodput row.
 
 Use `--iperf-duplex split` to run a forward client and a reverse client
 concurrently on two local ports. Each client reports its own receiver byte
-count. The output preserves both reports and identifies the duplex method
+count. The clients launch concurrently. The lab records each client's raw
+intervals without estimating their exact overlap. The output preserves both
+reports and identifies the duplex method
 so the summary cannot mix it with native `--bidir` trials.
 [iperf3 3.22.1 control](https://github.com/DaMistic727/firc/actions/runs/48991704813).
+
+The split mode passed all 16 clean Vision trials at 1, 4, 8 and 16 streams
+per direction on both routing modes and both VMs, with one repetition.
+At four streams on AArch64, kernelTcp reached 2.25 Gbit/s download and
+2.31 Gbit/s upload. At one stream per direction, the TUN route fell to
+70 Mbit/s download while it uploaded at 4.46 Gbit/s on the same VM.
+That asymmetry also appeared on x86-64. The TUN loop drains a batch of
+client traffic and flushes uploads before it services node reads. This is
+a candidate for a follow-up profile of the unbalanced workload.
+[Upload and read order in stack.c](https://github.com/hoaxisr/firc/blob/424461c1606d60e802f41e719d76be9e5d1bff8c/src/tunvless/src/tunnel/stack.c#L4254).
+
+The same job allowed up to 47 seconds for the native warmup with four
+streams per direction and isolated the iperf server per trial. Two of the
+four native trials completed. On AArch64 TUN and x86-64 kernelTcp, iperf3
+exited at warmup with `unable to receive results`. The two-job run remains
+red for those native cases. [Split and extended native iperf3 logs](https://github.com/DaMistic727/firc/actions/runs/49003397255).
