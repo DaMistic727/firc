@@ -79,3 +79,34 @@ Require per-direction Vision transition and coalesced TLS-tail tests, tests
 with blocked clients and nodes, mixed transports and failover, descriptor
 and pipe pressure, and before/after CPU, speed, latency and kernel memory
 on the target kernel before enabling the fast path.
+
+## Results
+
+Linux 7.0.0 Azure runners, median of five repetitions per mode. Each trial
+delivered 512 MiB in total. The relay counted every successful splice byte.
+The generator ran on the same VM and the loopback result includes its cost.
+
+| Runner | Workload | Buffered Gbit/s | Splice Gbit/s | Buffered CPU s/GiB | Splice CPU s/GiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| x86-64 | 1 duplex connection | 18.06 | 17.89 | 0.477 | 0.134 |
+| x86-64 | 8 one-way connections | 18.33 | 18.34 | 0.470 | 0.230 |
+| AArch64 | 1 duplex connection | 22.55 | 15.13 | 0.306 | 0.175 |
+| AArch64 | 8 one-way connections | 18.48 | 16.44 | 0.345 | 0.269 |
+
+The CPU reduction on ARM came with a lower end-to-end loopback rate. The
+duplex driver CPU rose from 0.190 s to 0.284 s, so the benchmark cannot
+attribute the throughput difference to the relay alone. The relay used
+64 KiB pipes and tracked 3 versus 7 relay FDs for one duplex flow, including
+the epoll FD. For eight one-way connections, peak nominal pipe capacity was
+1 MiB and tracked FDs were 17 versus 49. All completed splice trials
+delivered their entire payload via splice, with zero fallbacks.
+
+On both Linux runners, ASan and UBSan runs passed the 8-flow duplex
+backpressure test, the 128-flow digest/half-close stress test and abortive
+close checks in both relay modes. The backpressure test observed
+destination `EAGAIN` and partial writes. The raw trials and logs are in
+[GitHub Actions](https://github.com/DaMistic727/firc/actions/runs/48989942900).
+
+**GO for the isolated experiment. NO-GO for production integration.** These
+VM data establish a CPU hypothesis and quantify the FD tradeoff. An end-to-end
+Vision A/B under embedded resource limits is the outstanding decision point.
