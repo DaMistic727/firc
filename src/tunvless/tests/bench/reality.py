@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 
-SERVER = "10.93.0.1"
+SERVER = "10.93.1.1"
 CLIENT = "10.93.0.2"
 TARGET = "203.0.113.9"
 MASK = "mask.firc.test"
@@ -77,39 +77,48 @@ def background(stack, ns, log, *argv, env=None):
 
 def setup_network(stack):
     ident = uuid.uuid4().hex[:8]
-    client, server = "bvc-" + ident, "bvs-" + ident
-    for ns in (client, server):
+    client, server, router = (prefix + ident for prefix in ("bvc-", "bvs-", "bvr-"))
+    for ns in (client, server, router):
         run("ip", "netns", "add", ns)
         stack.callback(run, "ip", "netns", "delete", ns)
         run("ip", "-n", ns, "link", "set", "lo", "up")
-    run("ip", "link", "add", "bc0", "netns", client,
-        "type", "veth", "peer", "name", "bs0", "netns", server)
-    for ns, dev, address in ((client, "bc0", CLIENT), (server, "bs0", SERVER)):
-        run("ip", "-n", ns, "addr", "add", address + "/24", "dev", dev)
-        run("ip", "-n", ns, "link", "set", dev, "up")
+    for ns, dev, transit, address, gateway in (
+        (client, "bc0", "brc0", CLIENT, "10.93.0.1"),
+        (server, "bs0", "brs0", SERVER, "10.93.1.2"),
+    ):
+        run("ip", "link", "add", dev, "netns", ns,
+            "type", "veth", "peer", "name", transit, "netns", router)
+        for owner, iface, addr in ((ns, dev, address), (router, transit, gateway)):
+            run("ip", "-n", owner, "addr", "add", addr + "/30", "dev", iface)
+            run("ip", "-n", owner, "link", "set", iface, "up")
+        other = SERVER if ns == client else CLIENT
+        run("ip", "-n", ns, "route", "add", other + "/32", "via", gateway)
+    in_ns(router, "sysctl", "-qw", "net.ipv4.ip_forward=1")
     run("ip", "-n", server, "addr", "add", TARGET + "/32", "dev", "lo")
-    return client, server
+    return client, server, router
+
+
+def qdisc(ns, dev):
+    return json.loads(in_ns(ns, "tc", "-s", "-j", "qdisc", "show", "dev", dev))
 
 
 def shape(ns, dev, profile):
     rtt, loss, rate = PROFILES[profile]
-    args = ["tc", "qdisc", "replace", "dev", dev, "root", "netem", "limit", "25000"]
-    if rtt:
-        args += ["delay", f"{rtt / 2:g}ms"]
+    if profile == "clean":
+        if any(row["kind"] == "netem" for row in qdisc(ns, dev)):
+            in_ns(ns, "tc", "qdisc", "del", "dev", dev, "root")
+        return
+    args = ["tc", "qdisc", "replace", "dev", dev, "root", "netem", "limit", "25000",
+            "delay", f"{rtt / 2:g}ms", "rate", f"{rate}mbit"]
     if loss:
         args += ["loss", f"{loss:g}%"]
-    if rate:
-        args += ["rate", f"{rate}mbit"]
     in_ns(ns, *args)
 
 
-def namespace_stats(ns, dev):
+def retransmits(ns):
     rows = [row.split()[1:] for row in in_ns(ns, "cat", "/proc/net/snmp").splitlines()
             if row.startswith("Tcp:")]
-    counters = dict(zip(rows[0], map(int, rows[1])))
-    result = {"tcp_retransmits": counters["RetransSegs"],
-              "qdisc": json.loads(in_ns(ns, "tc", "-s", "-j", "qdisc", "show", "dev", dev))}
-    return result
+    return dict(zip(rows[0], map(int, rows[1])))["RetransSegs"]
 
 
 def process_snapshot(pid):
@@ -172,7 +181,7 @@ class Lab:
 
     def __init__(self, stack, args, folder):
         self.args, self.folder = args, folder
-        self.client, self.server = setup_network(stack)
+        self.client, self.server, self.router = setup_network(stack)
         self.cert, self.key = folder / "test.pem", folder / "test.key"
         run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-nodes", "-days", "2", "-keyout", self.key, "-out", self.cert, "-subj", f"/CN={MASK}",
@@ -190,7 +199,7 @@ class Lab:
                    f"{SERVER}:8443", "-cert", self.cert, "-key", self.key,
                    "-tls1_3", "-alpn", "h2,http/1.1", "-www", "-quiet")
         background(stack, self.server, folder / "origin.log", sys.executable, ORIGIN,
-                   TARGET, "8443", self.cert, self.key, "0")
+                   TARGET, "8443", self.cert, self.key, "0", "1.3", "--parallel")
         background(stack, self.server, folder / "iperf-server.log", "iperf3", "-s", "-B", TARGET)
         for port in (f"{SERVER}:8443", f"{TARGET}:8443", f"{TARGET}:5201"):
             self.listen(self.server, port)
@@ -233,11 +242,30 @@ table ip bench {{
 
     def redirected(self):
         rules = json.loads(in_ns(self.client, "nft", "-j", "list", "table", "ip", "bench"))
-        return sum(expr["counter"]["packets"] for item in rules["nftables"]
-                   for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
+        counts = {}
+        for item in rules["nftables"]:
+            if (rule := item.get("rule")) is None:
+                continue
+            for expr in rule["expr"]:
+                if "counter" in expr:
+                    chain = rule["chain"]
+                    counts[chain] = counts.get(chain, 0) + expr["counter"]["packets"]
+        return counts
+
+    def shape_line(self, profile):
+        setting = "on" if profile == "clean" else "off"
+        for ns, dev in ((self.client, "bc0"), (self.server, "bs0"),
+                        (self.router, "brc0"), (self.router, "brs0")):
+            in_ns(ns, "ethtool", "-K", dev, "tso", setting, "gso", setting, "gro", setting)
+        for dev in ("brc0", "brs0"):
+            shape(self.router, dev, profile)
+
+    def network_counters(self):
+        return dict(client_retransmits=retransmits(self.client), server_retransmits=retransmits(self.server),
+                    upload_qdisc=qdisc(self.router, "brs0"), download_qdisc=qdisc(self.router, "brc0"))
 
     def start_process(self, stack, binary, flow, workers, log, trace, dev, port, route):
-        link = (f"vless://{self.uuid}@{SERVER}:{PORT}?type=tcp&security=reality"
+        link = (f"vless://{self.uuid}@{SERVER}:{PORT}?encryption=none&type=tcp&security=reality"
                 f"&sni={MASK}&pbk={self.public}&sid={SID}&fp=chrome")
         if flow == "vision":
             link += "&flow=xtls-rprx-vision"
@@ -293,7 +321,8 @@ table ip bench {{
         jobs = directions * streams
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             result = list(pool.map(lambda item: self.https(self.body.stat().st_size, item[1],
-                                                           self.body, folder / f"reply-{item[0]}"),
+                                                           self.body, folder / f"reply-{item[0]}"
+                                                           if item[1] == "upload" else None),
                                    enumerate(jobs)))
         return sum(r[0] for r in result), sum(r[1] for r in result)
 
@@ -330,7 +359,7 @@ table ip bench {{
                         for side in ("client", "server")}
             if any(value != (flow == "vision") for value in observed.values()):
                 raise RuntimeError(f"unexpected Vision transitions in {log}: {observed}")
-            if routing == "kernel" and self.redirected() < 2:
+            if routing == "kernel" and sum(self.redirected().values()) < 2:
                 raise RuntimeError("the HTTPS mode check did not use kernelTcp")
             return observed
 
@@ -341,8 +370,7 @@ table ip bench {{
         folder.mkdir()
         with ExitStack() as stack:
             self.start_server(stack, flow)
-            for ns, dev in ((self.client, "bc0"), (self.server, "bs0")):
-                shape(ns, dev, profile)
+            self.shape_line(profile)
             # Verify transitions on separate connections with trace logging disabled for timing.
             observed = self.verify_mode(binary, routing, flow, workers, folder)
             log = folder / "tun.log"
@@ -365,23 +393,26 @@ table ip bench {{
                 stack.callback(stop, tracer, signal.SIGINT)
                 wait_for(lambda: all(re.search(r"^TracerPid:\s+[1-9]", Path(
                     f"/proc/{pid}/status").read_text(), re.M) for pid in pids), "strace attachment")
+            net_before = self.network_counters()
+            redirect_before = self.redirected() if routing == "kernel" else {}
             before = snapshot(pids)
-            net_before = namespace_stats(self.client, "bc0")
-            redirects = self.redirected() if routing == "kernel" else 0
             started = time.monotonic()
             up, down, samples = self.workload(workload, direction, streams, folder)
             elapsed = time.monotonic() - started
             after = snapshot(pids)
             if idle and holder.poll() is not None:
                 raise RuntimeError(f"idle holder exited during workload, see {held}")
-            net_after = namespace_stats(self.client, "bc0")
+            net_after = self.network_counters()
             syscall_count = None
             if tracer:
                 stop(tracer, signal.SIGINT)
                 report = (folder / "strace.txt").read_text()
                 total = next(line.split() for line in report.splitlines() if line.endswith(" total"))
                 syscall_count = int(total[2])
-            redirects = self.redirected() - redirects if routing == "kernel" else None
+            redirect_after = self.redirected() if routing == "kernel" else {}
+            redirect_chains = {chain: count - redirect_before.get(chain, 0)
+                               for chain, count in redirect_after.items()}
+            redirects = sum(redirect_chains.values()) if routing == "kernel" else None
             if redirects == 0:
                 raise RuntimeError("measured workload missed the kernelTcp redirect")
             if samples is None and self.args.latency_samples:
@@ -402,12 +433,17 @@ table ip bench {{
                           cpu_seconds_per_gib=(user + system) * 1024**3 / (up + down)
                           if workload != "short" else None,
                           host_system_s=host_system, host_softirq_s=host_softirq,
-                          tcp_retransmits=net_after["tcp_retransmits"] - net_before["tcp_retransmits"],
-                          qdisc_before=net_before["qdisc"], qdisc_after=net_after["qdisc"],
+                          client_tcp_retransmits=net_after["client_retransmits"] - net_before["client_retransmits"],
+                          server_tcp_retransmits=net_after["server_retransmits"] - net_before["server_retransmits"],
+                          network_before=net_before, network_after=net_after,
                           rss_before_kib=before["rss_kib"], rss_after_kib=after["rss_kib"],
                           peak_rss_kib=after["peak_rss_kib"], fds_before=before["fds"],
                           fds_after=after["fds"], threads=after["threads"], redirects=redirects,
-                          syscall_count=syscall_count, latency=latency(samples) if samples else None,
+                          redirect_chains=redirect_chains, syscall_count=syscall_count,
+                          latency=latency(samples) if samples else None,
+                          latency_scope="during-short-workload" if workload == "short" else "after-bulk",
+                          expected_path="vision-direct" if flow == "vision" and workload != "iperf"
+                          else "reality-encrypted",
                           latency_samples_s=samples, log_dir=folder.name)
             with (self.folder / "results.jsonl").open("a") as file:
                 file.write(json.dumps(result) + "\n")
@@ -444,7 +480,7 @@ def cli():
     p.add_argument("--cpus", help="optional tunvless CPU affinity, e.g. 2-5")
     p.add_argument("--duration", type=positive, default=15, help="iperf3 duration in seconds")
     p.add_argument("--warmup", type=positive, default=3, help="separate iperf3 warmup in seconds")
-    p.add_argument("--mib", type=positive, default=128, help="MiB per HTTPS transfer")
+    p.add_argument("--mib", type=positive, default=16, help="MiB per HTTPS transfer")
     p.add_argument("--repeat", type=positive, default=3)
     p.add_argument("--requests", type=positive, default=200, help="requests in short-connection test")
     p.add_argument("--latency-samples", type=int, default=100, help="HTTPS samples after bulk, 0 disables")
@@ -462,6 +498,10 @@ def cli():
         args.builds[label] = binary
     if any(n < 0 for n in args.idle):
         p.error("--idle cannot be negative")
+    if "https" in args.workload:
+        slowest = min((PROFILES[profile][2] for profile in args.profile if PROFILES[profile][2]), default=0)
+        if slowest and args.mib * 1024**2 * max(args.streams) * 8 / (slowest * 1e6) >= args.timeout:
+            p.error("HTTPS cannot finish at the shaped rate within --timeout; increase it or reduce --mib")
     if args.latency_samples < 0:
         p.error("--latency-samples cannot be negative")
     return args
@@ -475,7 +515,7 @@ def main(lab_type=Lab):
     args = cli()
     if sys.platform != "linux" or os.geteuid() != 0:
         raise RuntimeError("run on Linux as root with TUN and netns available")
-    tools = ["ip", "ss", "tc", "nft", "curl", "iperf3", "openssl", args.xray]
+    tools = ["ip", "ss", "tc", "nft", "curl", "iperf3", "openssl", "ethtool", "sysctl", args.xray]
     tools += ["strace"] if args.syscalls else []
     tools += ["taskset"] if args.cpus else []
     for tool in tools:
