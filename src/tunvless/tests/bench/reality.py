@@ -377,14 +377,15 @@ table ip bench {{
         with ExitStack() as stack:
             log = folder / "trace.log"
             self.start_tun(stack, binary, routing, flow, workers, log, trace=True)
-            self.https_bulk("duplex", workers if self.layout != "single" else 1, folder, self.check_body)
+            streams = workers if self.layout != "single" else 1
+            self.https_bulk("duplex", streams, folder, self.check_body)
             trace = log.read_text()
             observed = {side: f"{side} switched to direct copy" in trace
                         for side in ("client", "server")}
             if any(value != (flow == "vision") for value in observed.values()):
                 raise RuntimeError(f"unexpected Vision transitions in {log}: {observed}")
-            if routing == "kernel" and sum(self.redirected().values()) < 2:
-                raise RuntimeError("the HTTPS mode check did not use kernelTcp")
+            if routing == "kernel":
+                self.check_redirects(self.redirected(), 2 * streams, workers)
             return observed
 
     def trial(self, label, binary, routing, flow, workers, profile, workload, direction, streams,

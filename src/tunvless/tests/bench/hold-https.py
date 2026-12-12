@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPResponse
+import selectors
 import signal
 import socket
 import ssl
@@ -28,7 +29,16 @@ def connect(_):
 
 
 with ThreadPoolExecutor(max_workers=8) as pool, ExitStack() as stack:
-    for _, peer in pool.map(connect, range(int(count))):
+    watcher = stack.enter_context(selectors.DefaultSelector())
+    for tls, peer in pool.map(connect, range(int(count))):
         stack.enter_context(peer)
+        tls.setblocking(False)
+        watcher.register(tls, selectors.EVENT_READ)
     print(f"holding {count}", flush=True)
-    done.wait()
+    while not done.is_set():
+        for key, _ in watcher.select(0.1):
+            try:
+                key.fileobj.recv(1)
+            except ssl.SSLWantReadError:
+                continue
+            raise RuntimeError("an idle HTTPS connection stopped being idle or closed")
