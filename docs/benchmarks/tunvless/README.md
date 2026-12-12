@@ -4,7 +4,7 @@ This lab compares builds of the same tunvless program. The client namespace
 contains tunvless and the load generators. A forwarding namespace shapes the
 path to a local Xray on the server side. HTTPS and iperf3 origins live with Xray.
 There are no public endpoints or default routes in the lab. Xray accepts only
-the two test destination ports and keys are generated for each invocation.
+the test destination ports and keys are generated for each invocation.
 
 ## Run
 
@@ -145,3 +145,37 @@ smoke repetition, so it only illustrates the workload at the specified profile.
 [Raw netem results](https://github.com/DaMistic727/firc/actions/runs/48989942900).
 That CI run also recorded an iperf3 3.16 multi-stream duplex results-exchange
 failure on the TUN route. A failed trial stays outside the throughput summary.
+
+### Clean HTTPS matrix
+
+All 288 trials passed. Each VM covered both routing modes, both REALITY
+modes, download, upload and duplex, and 1, 4, 8 and 16 concurrent streams
+with three repetitions. Each connection transferred 16 MiB. The table
+shows AArch64 medians for four simultaneous uploads and four downloads.
+
+| Routing | REALITY mode | Aggregate HTTPS goodput | tunvless CPU s/GiB | Peak RSS |
+| --- | --- | ---: | ---: | ---: |
+| TUN | Vision | 4.27 Gbit/s | 1.52 | 7.41 MiB |
+| TUN | Encrypted TCP | 4.22 Gbit/s | 1.68 | 7.38 MiB |
+| kernelTcp | Vision | 3.92 Gbit/s | 1.36 | 6.82 MiB |
+| kernelTcp | Encrypted TCP | 4.25 Gbit/s | 1.36 | 6.77 MiB |
+
+[Raw HTTPS, iperf3 and netem matrix](https://github.com/DaMistic727/firc/actions/runs/48991104193).
+
+### iperf3 results exchange under duplex load
+
+With iperf3 3.16, both VMs completed every clean unidirectional case and every
+native duplex case with one stream per direction. Of 96 clean iperf3 trials,
+73 returned valid results. The 23 failures were native duplex with multiple
+streams. On iperf3 3.22.1, the direct TCP control passed at all four stream
+counts on both VMs. The REALITY control completed with one stream per direction.
+All 24 native REALITY trials at 4, 8 and 16 streams reached the 16-second
+runner deadline across both routing and REALITY modes. This isolates the
+observation to the tunneled workload in this lab. The responsible component
+and failure mechanism remain unconfirmed. Failed trials have no goodput row.
+
+Use `--iperf-duplex split` to run a forward client and a reverse client
+concurrently on two local ports. Each client reports its own receiver byte
+count. The output preserves both reports and identifies the duplex method
+so the summary cannot mix it with native `--bidir` trials.
+[iperf3 3.22.1 control](https://github.com/DaMistic727/firc/actions/runs/48991704813).
