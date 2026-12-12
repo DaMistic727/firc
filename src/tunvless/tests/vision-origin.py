@@ -56,10 +56,13 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(out)
     do_POST = do_PUT
 class S(ThreadingHTTPServer):
+    parallel = "--parallel" in sys.argv[7:]
+    if parallel:
+        request_queue_size = 128
     daemon_threads = True
     def get_request(self):
         s, a = self.socket.accept()
-        return ctx.wrap_socket(s, server_side=True), a
+        return ctx.wrap_socket(s, server_side=True, do_handshake_on_connect=not self.parallel), a
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 if len(sys.argv) > 6 and sys.argv[6] == "1.2":
