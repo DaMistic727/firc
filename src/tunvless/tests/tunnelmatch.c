@@ -7256,6 +7256,10 @@ static int g_rd_redial;
 static int g_rd_hold;
 static int g_rd_in_connect;
 
+static int rd_connect_count(void) {
+    return __atomic_load_n(&g_rd_connects, __ATOMIC_RELAXED);
+}
+
 static int rd_connect(const void *ctx, void *sess, int t) {
     (void)t;
     const struct fnode *n = ctx;
@@ -7310,7 +7314,7 @@ static void t_rotated_fd_rearm(void) {
     static struct dialer rd = { .ops = &rd_ops, .ctx = &g_fn[0], .silence_s = 20 };
     while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
     g_spare_want = 0;
-    g_rd_connects = 0;
+    __atomic_store_n(&g_rd_connects, 0, __ATOMIC_RELAXED);
     g_rd_fd_first = g_rd_fd_second = -1;
     __atomic_store_n(&g_rd_redial, 0, __ATOMIC_RELEASE);
     stack_setup(&rd);
@@ -7347,7 +7351,7 @@ static void t_rotated_fd_rearm(void) {
     check(__atomic_load_n(&g_rd_in_connect, __ATOMIC_ACQUIRE),
           "rotated fd: the connector picked up the re-dial job");
     for (int i = 0; i < 60; i++) loop_turn(&L, 1);
-    check(c->pending && c->fd < 0 && g_rd_connects == 1,
+    check(c->pending && c->fd < 0 && rd_connect_count() == 1,
           "rotated fd: conn_ready waits for the re-connect to finish, not a stale done");
 
     __atomic_store_n(&g_rd_hold, 0, __ATOMIC_RELEASE);
@@ -7357,7 +7361,7 @@ static void t_rotated_fd_rearm(void) {
     __atomic_store_n(&g_epctl_on, 0, __ATOMIC_RELEASE);
 
     int fd1 = c->fd;
-    check(g_rd_connects == 2, "rotated fd: the dialer was asked to connect a second time");
+    check(rd_connect_count() == 2, "rotated fd: the dialer was asked to connect a second time");
     check(fd0 >= 0 && fd1 == fd0, "rotated fd: the re-dial reused the same fd number");
 
     int add = 0, badmod = 0;
@@ -7435,7 +7439,7 @@ static struct dialer g_tk_dl = { .ops = &tk_ops, .ctx = &g_fn[0], .silence_s = 2
 static void tk_arm(int at) {
     while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
     g_spare_want = 0;
-    g_rd_connects = 0;
+    __atomic_store_n(&g_rd_connects, 0, __ATOMIC_RELAXED);
     g_rd_fd_first = g_rd_fd_second = -1;
     __atomic_store_n(&g_rd_hold, 0, __ATOMIC_RELEASE);
     g_tk_n = 0;
@@ -7493,11 +7497,11 @@ static void tk_tun_case(int fin) {
              "a redial asked right after the dialer took X%s: ACK %u covers it, the dialer holds 150 bytes once",
              fin ? " with FIN" : "", (unsigned)want);
     check(redialed && n == 1 && last.ack == want && !(last.tcp_flags & TCP_RST) && ready && alive &&
-              g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) && g_rd_connects == 2,
+              g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) && rd_connect_count() == 2,
           what);
     if (last.ack != want || g_tk_n != 150)
         fprintf(stderr, "  ack %u (want %u), dialer bytes %zu, connects %d\n", (unsigned)last.ack, (unsigned)want,
-                g_tk_n, g_rd_connects);
+                g_tk_n, rd_connect_count());
     if (fin && alive) {
         g_now_ns = now_ns();
         int gone = conn_deadlines(c, &g_tun, g_now_ns);
@@ -7534,9 +7538,9 @@ static void t_early_bytes_at_trial_deadline_are_taken_once(void) {
     int redialed = c->pending && g_tk_fired && g_tk_n == 100;
     int second = tk_ready(c);
     check(held && first && redialed && second && conn_find(&k) == c && !c->early && g_tk_n == 100 &&
-              !memcmp(g_tk_log, msg, 100) && g_rd_connects == 2,
+              !memcmp(g_tk_log, msg, 100) && rd_connect_count() == 2,
           "early data the dialer took before asking a redial is not sent again after it");
-    if (g_tk_n != 100) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (g_tk_n != 100) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, rd_connect_count());
     while (g_live_n) conn_drop(&g_conns[g_live[0]]);
     stack_setup(&g_dial);
     dev_drain(NULL);
@@ -7561,7 +7565,7 @@ static void t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow(void) {
     check(first && redialed && second && conn_find(&k) == c && !c->early && g_tk_n == 6 &&
               !memcmp(g_tk_log, ping, 6),
           "a held datagram the dialer took before asking a redial is not sent again after it");
-    if (g_tk_n != 6) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (g_tk_n != 6) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, rd_connect_count());
     g_tk_n = 0;
     g_tk_sends = 0;
     g_tk_at = 1;
@@ -8442,12 +8446,12 @@ static void t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket(void
     int sent = c && send(fd, msg, 100, MSG_NOSIGNAL) == 100;
     for (int i = 0; sent && i < 200 && g_tk_n < 100; i++) loop_turn(&g_L, 10);
     sent = sent && g_tk_n == 100 && send(fd, msg + 100, 50, MSG_NOSIGNAL) == 50;
-    for (int i = 0; sent && i < 300 && !(g_tk_fired && g_rd_connects == 2 && !c->pending); i++) loop_turn(&g_L, 10);
+    for (int i = 0; sent && i < 300 && !(g_tk_fired && rd_connect_count() == 2 && !c->pending); i++) loop_turn(&g_L, 10);
     spin(5);
-    check(sent && g_tk_fired && g_rd_connects == 2 && k_conn_of(fd) == c && !c->pending && k_seen(fd) == 'W' &&
+    check(sent && g_tk_fired && rd_connect_count() == 2 && k_conn_of(fd) == c && !c->pending && k_seen(fd) == 'W' &&
               g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
           "a socket: a redial asked right after the dialer took X keeps the client, 150 bytes once");
-    if (g_tk_n != 150) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (g_tk_n != 150) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, rd_connect_count());
     if (fd >= 0) close(fd);
     k_reset();
     stack_setup(&g_dial);
