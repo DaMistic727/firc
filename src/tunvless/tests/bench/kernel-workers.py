@@ -31,7 +31,7 @@ class ShardedLab(Lab):
         ports = list(range(REDIR, REDIR + workers))
         pids = [self.start_process(stack, binary, flow, 1, log, trace, f"vl{i}", port, i == 0)
                 for i, port in enumerate(ports)]
-        chains = "\n".join(f"chain worker{i} {{ counter redirect to :{port}; }}"
+        chains = "\n".join(f"chain worker{i} {{ meta l4proto tcp counter redirect to :{port}; }}"
                            for i, port in enumerate(ports))
         targets = ", ".join(f"{i} : jump worker{i}" for i in range(workers))
         selector = f"numgen inc mod {workers} vmap {{ {targets} }}" if workers > 1 else "jump worker0"
