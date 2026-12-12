@@ -1,6 +1,9 @@
+from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
 import unittest
 
-from reality import checked_iperf, latency, strace_calls
+from reality import IPERF_DOWNLOAD_PORT, IPERF_PORT, Lab, checked_iperf, latency, strace_calls
 from summary import estimate, groups
 
 
@@ -27,6 +30,29 @@ class MetricsTests(unittest.TestCase):
         for total in ("100.00    0.004657           6       765         4 total",
                       "100.00    0.004657                   765         4 total"):
             self.assertEqual(strace_calls(heading + total), 765)
+
+    def test_duplex_starts_independent_upload_and_download_together(self):
+        lab = Lab.__new__(Lab)
+        lab.args = SimpleNamespace(iperf_duplex="split", duration=3)
+        ready = Barrier(2)
+
+        def iperf(direction, streams, seconds, folder, warm, port, suffix):
+            self.assertEqual((streams, seconds, warm, suffix), (4, 3, False, "-" + direction))
+            ready.wait(timeout=2)
+            if direction == "upload":
+                self.assertEqual(port, IPERF_PORT)
+                return 100, 0
+            self.assertEqual(direction, "download")
+            self.assertEqual(port, IPERF_DOWNLOAD_PORT)
+            return 0, 200
+
+        lab.iperf = iperf
+        self.assertEqual(lab.workload("iperf", "duplex", 4, Path(".")), (100, 200, None))
+
+    def test_summary_separates_split_duplex_from_native(self):
+        native = dict(workload="iperf", direction="duplex", build="base", traced=False)
+        split = dict(native, iperf_duplex="split")
+        self.assertEqual({key[-3] for key in groups([native, split])}, {"native", "split"})
 
     def test_strace_refuses_incomplete_output(self):
         with self.assertRaisesRegex(ValueError, "missing its header or total"):

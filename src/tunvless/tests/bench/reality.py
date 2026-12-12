@@ -223,12 +223,18 @@ class Lab:
         iperf_ports = [IPERF_PORT]
         if args.iperf_duplex == "split" and "iperf" in args.workload and "duplex" in args.direction:
             iperf_ports.append(IPERF_DOWNLOAD_PORT)
-        self.target_ports = ", ".join(map(str, (*iperf_ports, 8443)))
-        for port in iperf_ports:
-            background(stack, self.server, folder / f"iperf-server-{port}.log", "iperf3", "-s", "-B", TARGET,
-                       "-p", str(port))
-        for address in (f"{SERVER}:8443", f"{TARGET}:8443", *(f"{TARGET}:{port}" for port in iperf_ports)):
+        self.target_ports = ",".join(map(str, (*iperf_ports, 8443)))
+        for address in (f"{SERVER}:8443", f"{TARGET}:8443"):
             self.listen(self.server, address)
+
+    def start_iperf(self, stack, folder, direction):
+        ports = [IPERF_PORT]
+        if direction == "duplex" and self.args.iperf_duplex == "split":
+            ports.append(IPERF_DOWNLOAD_PORT)
+        for port in ports:
+            background(stack, self.server, folder / f"iperf-server-{port}.log", "iperf3",
+                       "-s", "-B", TARGET, "-p", str(port))
+            self.listen(self.server, f"{TARGET}:{port}")
 
     def listen(self, ns, address):
         wait_for(lambda: address in in_ns(ns, "ss", "-ltn"), f"{address} to listen")
@@ -247,7 +253,7 @@ class Lab:
                                                                  "privateKey": self.private,
                                                                  "shortIds": [SID]}}}],
             "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
-                {"action": "allow", "network": "tcp", "ip": [TARGET], "port": self.target_ports.replace(" ", "")},
+                {"action": "allow", "network": "tcp", "ip": [TARGET], "port": self.target_ports},
                 {"action": "block", "delay": 0},
             ]}}],
         }
@@ -432,6 +438,8 @@ table ip bench {{
         folder.mkdir()
         with ExitStack() as stack:
             self.start_server(stack, flow)
+            if workload == "iperf":
+                self.start_iperf(stack, folder, direction)
             self.shape_line(profile)
             # Verify transitions on separate connections with trace logging disabled for timing.
             observed = self.verify_mode(binary, routing, flow, workers, folder)
