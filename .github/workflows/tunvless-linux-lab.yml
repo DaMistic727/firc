@@ -39,27 +39,42 @@ jobs:
           printf '%s  %s\n' "$SHA" "$ASSET" | sha256sum -c
           unzip -o "$ASSET" xray
       - run: make -C src/tunvless fetch
-      - run: make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror
-      - name: Capture baseline and worker comparison with unchanged production sources
+      - id: build
+        run: make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror
+      - name: Validate unchanged sources and metric parser
+        run: |
+          git diff --exit-code 424461c1606d60e802f41e719d76be9e5d1bff8c -- src/tunvless/src src/tunvless/build src/tunvless/Makefile
+          python3 -m unittest discover -s src/tunvless/tests/bench -v
+          mkdir results
+      - name: Capture worker ownership and scaling
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
-          git diff --exit-code "$base" -- src/tunvless/src src/tunvless/build src/tunvless/Makefile
           bench=src/tunvless/tests/bench
-          mkdir results
-          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 16 --warmup 1 --latency-samples 10)
-          python3 -m unittest discover -s "$bench" -v
-          sudo python3 "$bench/reality.py" "${common[@]}" --output results/baseline \
-            --profile clean --streams 1 4 8 16 --duration 2 --repeat 3 --requests 50
+          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 32 --latency-samples 10)
+          workers=(--profile clean --routing kernel --flow vision --streams 16 --workers 1 2 3 4 \
+                   --workload https --direction duplex --repeat 3)
+          sudo python3 "$bench/reality.py" "${common[@]}" "${workers[@]}" --output results/tun-workers
+          sudo python3 "$bench/kernel-workers.py" "${common[@]}" "${workers[@]}" --output results/tcp-workers
+      - name: Exercise netem, idle connections and syscall counting
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          base=424461c1606d60e802f41e719d76be9e5d1bff8c
+          bench=src/tunvless/tests/bench
+          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 4 --latency-samples 10)
           sudo python3 "$bench/reality.py" "${common[@]}" --output results/shaped \
             --profile wan loss slow --routing kernel --flow vision --streams 1 4 --workload https \
             --direction duplex --repeat 1 --idle 0 16
           sudo python3 "$bench/reality.py" "${common[@]}" --output results/syscalls \
             --profile clean --routing kernel --flow vision --streams 4 --workload https \
             --direction duplex --repeat 1 --syscalls
-          workers=(--profile clean --routing kernel --flow vision --streams 16 --workers 1 2 3 4 \
-                   --workload https --direction duplex --repeat 3)
-          sudo python3 "$bench/reality.py" "${common[@]}" "${workers[@]}" --output results/tun-workers
-          sudo python3 "$bench/kernel-workers.py" "${common[@]}" "${workers[@]}" --output results/tcp-workers
+      - name: Exercise all baseline transport and workload combinations
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          base=424461c1606d60e802f41e719d76be9e5d1bff8c
+          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
+            --build "$base=src/tunvless/out/tunvless" --output results/baseline --warmup 1 \
+            --profile clean --streams 1 4 8 16 --mib 16 --duration 1 --repeat 1 --requests 50 --latency-samples 10
       - if: always()
         run: |
           if [ -d results ]; then
@@ -73,7 +88,7 @@ jobs:
           path: |
             results/**/*.jsonl
             results/**/metadata.json
-            results/**/iperf.json
+            results/**/*iperf.json
             results/**/*.log
             results/**/strace.txt
 
@@ -87,6 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - working-directory: src/tunvless/tests/bench
+        shell: bash
         run: |
           mkdir -p splice-results
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic splice-relay.c -o /tmp/splice-relay
