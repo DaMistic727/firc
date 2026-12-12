@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nftables iperf3 strace
@@ -53,3 +55,28 @@ jobs:
           path: |
             results/**/*.json*
             results/**/*.log
+
+  splice:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - working-directory: src/tunvless/tests/bench
+        run: |
+          mkdir -p splice-results
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic splice-relay.c -o /tmp/splice-relay
+          cc -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -no-pie splice-relay.c -o /tmp/splice-relay-asan
+          python3 splice.py /tmp/splice-relay-asan --size 262147 --flows 8 --duplex --stall-ms 150 --sockbuf 4096 --verify --repeat 1 | tee splice-results/backpressure.jsonl
+          python3 splice.py /tmp/splice-relay-asan --size 8193 --flows 128 --duplex --verify --repeat 1 | tee splice-results/stress.jsonl
+          python3 splice.py /tmp/splice-relay-asan --reset --repeat 1 | tee splice-results/reset.jsonl
+          python3 splice.py /tmp/splice-relay --size 268435456 --duplex --repeat 5 | tee splice-results/duplex.jsonl
+          python3 splice.py /tmp/splice-relay --size 67108864 --flows 8 --repeat 5 | tee splice-results/multistream.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: splice-${{ matrix.runner }}
+          path: src/tunvless/tests/bench/splice-results
