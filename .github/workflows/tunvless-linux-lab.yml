@@ -1,7 +1,7 @@
 name: tunvless Linux lab
 on:
   push:
-    branches: [perf/tunvless-linux-iperf]
+    branches: [perf/tunvless-linux-duplex]
   workflow_dispatch:
 permissions:
   contents: read
@@ -55,33 +55,25 @@ jobs:
           ./configure --disable-shared --enable-static
           make -j"$(nproc)"
           src/iperf3 --version
-      - name: Compare raw TCP and REALITY using the same iperf3 build
+      - name: Measure concurrent independent upload and download
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
           bench=src/tunvless/tests/bench
-          sudo env "PATH=$PWD/iperf-3.22.1/src:$PATH" "PYTHONPATH=$PWD/$bench" python3 - <<'PYTHON'
-          from contextlib import ExitStack
-          from pathlib import Path
-          from reality import setup_network, background, in_ns, run, wait_for, TARGET, SERVER, CLIENT, checked_iperf
-          import json
-
-          out = Path("results/direct")
-          out.mkdir()
-          with ExitStack() as stack:
-              client, server, router = setup_network(stack)
-              run("ip", "-n", router, "route", "add", TARGET + "/32", "via", SERVER)
-              run("ip", "-n", client, "route", "add", TARGET + "/32", "via", "10.93.0.1")
-              background(stack, server, out / "server.log", "iperf3", "-s", "-B", TARGET)
-              wait_for(lambda: f"{TARGET}:5201" in in_ns(server, "ss", "-ltn"), "direct iperf3 server")
-              for streams in (1, 4, 8, 16):
-                  raw = in_ns(client, "iperf3", "-J", "-c", TARGET, "-P", str(streams), "-t", "1", "--bidir")
-                  (out / f"iperf-{streams}.json").write_text(raw)
-                  checked_iperf(json.loads(raw), "duplex")
-          PYTHON
           sudo env "PATH=$PWD/iperf-3.22.1/src:$PATH" python3 "$bench/reality.py" --xray ./xray \
-            --build "$base=src/tunvless/out/tunvless" --output results/iperf-new \
-            --profile clean --streams 1 4 8 16 --workload iperf --direction duplex --repeat 1 \
-            --timeout 15 --mib 1 --latency-samples 0 --duration 1 --warmup 1 --keep-going
+            --build "$base=src/tunvless/out/tunvless" --output results/split \
+            --profile clean --routing kernel tun --flow vision --streams 1 4 8 16 \
+            --workload iperf --direction duplex --iperf-duplex split --repeat 1 \
+            --timeout 30 --mib 1 --latency-samples 0 --duration 3 --warmup 1 --keep-going
+      - name: Recheck native duplex over a longer deadline
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          base=424461c1606d60e802f41e719d76be9e5d1bff8c
+          bench=src/tunvless/tests/bench
+          sudo env "PATH=$PWD/iperf-3.22.1/src:$PATH" python3 "$bench/reality.py" --xray ./xray \
+            --build "$base=src/tunvless/out/tunvless" --output results/native \
+            --profile clean --routing kernel tun --flow vision --streams 4 \
+            --workload iperf --direction duplex --repeat 1 \
+            --timeout 45 --mib 1 --latency-samples 0 --duration 3 --warmup 2 --keep-going
       - if: always()
         run: |
           if [ -d results ]; then
