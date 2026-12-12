@@ -20,7 +20,8 @@ Audited against upstream [424461c](https://github.com/hoaxisr/firc/tree/424461c1
   on the connection setup path. Bulk payload can stay with the owner.
 - `ctl_pass` currently consumes one close stream. It visits only that loop's live
   sockets and the global park queue before it sends each close acknowledgment.
-  `kb_add` tracks kernel TCP bytes in thread-local counters. `bytes_report` currently
+  The backend applies late acknowledgments to outstanding close debt before
+  newer commands. `kb_add` tracks kernel TCP bytes in thread-local counters. `bytes_report` currently
   runs on loop 0. Merely sharing the listener with more loops would change both
   close semantics and reported counters.
 
@@ -48,7 +49,7 @@ relay process. Concurrent duplex transfers need enough connections to keep all
 owners busy. A single TCP stream remains on one owner.
 
 The experimental PR can be reviewed and applied independently. To run it, pass
-the directory containing `reality.py` from the P0-1 benchmark checkout through
+the directory containing `reality.py` from [P0-1 harness commit e6206e0](https://github.com/DaMistic727/firc/commit/e6206e0c9843e57abd5fea6decf6a2ad6f5d106d) through
 `PYTHONPATH`:
 
 ```sh
