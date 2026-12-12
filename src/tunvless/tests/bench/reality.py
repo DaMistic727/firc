@@ -3,7 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import hashlib
 import itertools
 import json
@@ -19,6 +19,8 @@ import sys
 import time
 import uuid
 
+from resources import ResourceSampler, cgroup_command, process_cgroup
+
 SERVER = "10.93.1.1"
 CLIENT = "10.93.0.2"
 TARGET = "203.0.113.9"
@@ -26,6 +28,7 @@ MASK = "mask.firc.test"
 SID = "0123456789abcdef"
 PORT = 18443
 REDIR = 3600
+EXPERIMENT_OPTIONS = ("STEER_VISION_SPLICE", "STEER_KERNEL_TCP_WORKERS")
 IPERF_PORT = 5201
 IPERF_DOWNLOAD_PORT = 5202
 BENCH = Path(__file__).resolve().parent
@@ -198,6 +201,8 @@ class Lab:
 
     def __init__(self, stack, args, folder):
         self.args, self.folder = args, folder
+        self.variant_env = {}
+        self.cgroup = None
         self.client, self.server, self.router = setup_network(stack)
         self.cert, self.key = folder / "test.pem", folder / "test.key"
         run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -304,7 +309,9 @@ table ip bench {{
                 f"&sni={MASK}&pbk={self.public}&sid={SID}&fp=chrome")
         if flow == "vision":
             link += "&flow=xtls-rprx-vision"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("STEER_TUN_")}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("STEER_TUN_") and k not in EXPERIMENT_OPTIONS}
+        env.update(self.variant_env)
         env["STEER_TUN_THREADS"] = str(workers)
         if trace:
             env["STEER_TUN_TRACE"] = "1"
@@ -317,6 +324,8 @@ table ip bench {{
             cmd += ["-a", f"203.0.113.{port - REDIR + 16}/32"]
         if port:
             cmd += ["--tcp-port", str(port)]
+        if self.cgroup is not None:
+            cmd = cgroup_command(self.cgroup, cmd)
         tun = background(stack, self.client, log, *cmd, env=env)
         if route:
             wait_for(lambda: f"dev {dev}" in run("ip", "-n", self.client, "route", "show", TARGET + "/32"),
@@ -416,13 +425,16 @@ table ip bench {{
         if sum(counters.values()) < expected:
             raise RuntimeError(f"kernelTcp redirects {counters}, expected at least {expected}")
 
-    def verify_mode(self, binary, routing, flow, workers, folder):
+    def verify_mode(self, label, binary, routing, flow, workers, folder):
         with ExitStack() as stack:
             log = folder / "trace.log"
             self.start_tun(stack, binary, routing, flow, workers, log, trace=True)
             streams = workers if self.layout != "single" else 1
             self.https_bulk("duplex", streams, folder, self.check_body)
             trace = log.read_text()
+            for pattern in self.args.require_log.get(label, []):
+                if not pattern.search(trace):
+                    raise RuntimeError(f"{label} lacks activation evidence {pattern.pattern!r} in {log}")
             observed = {side: f"{side} switched to direct copy" in trace
                         for side in ("client", "server")}
             if any(value != (flow == "vision") for value in observed.values()):
@@ -436,13 +448,17 @@ table ip bench {{
         folder = self.folder / "-".join(map(str, (label, routing, flow, workers, profile, workload,
                                                   direction, streams, idle, repetition, int(traced))))
         folder.mkdir()
+        self.variant_env = self.args.build_env.get(label, {})
         with ExitStack() as stack:
             self.start_server(stack, flow)
             if workload == "iperf":
                 self.start_iperf(stack, folder, direction)
             self.shape_line(profile)
             # Verify transitions on separate connections with trace logging disabled for timing.
-            observed = self.verify_mode(binary, routing, flow, workers, folder)
+            observed = self.verify_mode(label, binary, routing, flow, workers, folder)
+            if self.args.cgroup_root is not None:
+                self.cgroup = stack.enter_context(process_cgroup(self.args.cgroup_root))
+                stack.callback(setattr, self, "cgroup", None)
             log = folder / "tun.log"
             pids = self.start_tun(stack, binary, routing, flow, workers, log)
             if idle:
@@ -466,9 +482,11 @@ table ip bench {{
             net_before = self.network_counters()
             redirect_before = self.redirected() if routing == "kernel" else {}
             before = snapshot(pids)
-            started = time.monotonic()
-            up, down, samples = self.workload(workload, direction, streams, folder)
-            elapsed = time.monotonic() - started
+            probe = ResourceSampler(self.cgroup, pids) if self.cgroup is not None else nullcontext()
+            with probe as sampler:
+                started = time.monotonic()
+                up, down, samples = self.workload(workload, direction, streams, folder)
+                elapsed = time.monotonic() - started
             after = snapshot(pids)
             if idle and holder.poll() is not None:
                 raise RuntimeError(f"idle holder exited during workload, see {held}")
@@ -522,7 +540,8 @@ table ip bench {{
                           latency_scope="during-short-workload" if workload == "short" else "after-bulk",
                           expected_path="vision-inner-tls" if flow == "vision" and workload != "iperf"
                           else "reality-encrypted",
-                          latency_samples_s=samples, log_dir=folder.name)
+                          latency_samples_s=samples, log_dir=folder.name,
+                          resource_samples=sampler.result() if sampler else None)
         with (self.folder / "results.jsonl").open("a") as file:
             file.write(json.dumps(result) + "\n")
         print(json.dumps({key: result[key] for key in
@@ -544,6 +563,11 @@ def cli(lab_type=Lab):
     p.add_argument("--build", action="append", required=True, metavar="LABEL=PATH",
                    help="build label (include commit SHA) and path; repeat to compare builds")
     p.add_argument("--output", type=Path, required=True, help="new directory for results and logs")
+    p.add_argument("--build-env", action="append", default=[], metavar="LABEL:NAME=VALUE",
+                   help="set an experimental STEER option on one build only")
+    p.add_argument("--require-log", action="append", default=[], metavar="LABEL=REGEX",
+                   help="require a feature marker in a build's untimed Vision preflight")
+    p.add_argument("--cgroup-root", type=Path, help="sample kernel memory and peak FDs under this cgroup v2 parent")
     p.add_argument("--xray", default="xray", help="Xray path or command")
     p.add_argument("--routing", nargs="+", choices=lab_type.routing_modes, default=list(lab_type.routing_modes))
     p.add_argument("--flow", nargs="+", choices=("vision", "encrypted"), default=["vision", "encrypted"])
@@ -577,6 +601,26 @@ def cli(lab_type=Lab):
         if not binary.is_file() or not os.access(binary, os.X_OK):
             p.error(f"missing executable build: {binary}")
         args.builds[label] = binary
+    build_env = {}
+    for spec in args.build_env:
+        label, _, setting = spec.partition(":")
+        name, sep, value = setting.partition("=")
+        if label not in args.builds or not sep or name not in EXPERIMENT_OPTIONS:
+            p.error(f"invalid build option {spec!r}")
+        build_env.setdefault(label, {})[name] = value
+    args.build_env = build_env
+    require_log = {}
+    for spec in args.require_log:
+        label, sep, pattern = spec.partition("=")
+        if label not in args.builds or not sep or not pattern:
+            p.error(f"invalid activation marker {spec!r}")
+        try:
+            require_log.setdefault(label, []).append(re.compile(pattern, re.M))
+        except re.error as error:
+            p.error(f"invalid activation marker {spec!r}: {error}")
+    args.require_log = require_log
+    if args.cgroup_root is not None:
+        args.cgroup_root = args.cgroup_root.resolve()
     if any(n < 0 for n in args.idle):
         p.error("--idle cannot be negative")
     if "https" in args.workload:
