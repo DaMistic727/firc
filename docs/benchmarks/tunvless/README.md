@@ -108,6 +108,14 @@ different entry points. The active [health-selection PR](https://github.com/hoax
 and [bandwidth-selection PR](https://github.com/hoaxisr/firc/pull/57) change
 how the software selects nodes, while this lab holds the node fixed.
 
+The current implementation already has TUN offload, reused per-loop scratch,
+and a bounded live connection table with reclamation after bursts. The lab
+keeps those paths in the baseline. The open control protocol issue and the
+closed tunnel device limit and XHTTP issues do not describe the same
+relay hot path. [Control protocol #45](https://github.com/hoaxisr/firc/issues/45) ·
+[Tunnel device limit #20](https://github.com/hoaxisr/firc/issues/20) ·
+[XHTTP padding #22](https://github.com/hoaxisr/firc/issues/22).
+
 ## Captured baseline
 
 Production snapshot [424461c](https://github.com/hoaxisr/firc/tree/424461c1606d60e802f41e719d76be9e5d1bff8c).
