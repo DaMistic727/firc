@@ -28,7 +28,7 @@ jobs:
           fetch-depth: 0
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iperf3 strace
+          sudo apt-get install -y --no-install-recommends nftables iperf3 strace ethtool
           sudo modprobe sch_netem
       - name: Fetch pinned Xray release
         env:
@@ -40,14 +40,26 @@ jobs:
           unzip -o "$ASSET" xray
       - run: make -C src/tunvless fetch
       - run: make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror
-      - name: Run a diagnostic trial with unchanged production sources
+      - name: Capture baseline and worker comparison with unchanged production sources
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
           git diff --exit-code "$base" -- src/tunvless/src src/tunvless/build src/tunvless/Makefile
-          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
-            --build "$base=src/tunvless/out/tunvless" --output results \
-            --profile clean --routing tun --flow vision --streams 1 --mib 4 --workload https \
-            --direction download --repeat 1 --latency-samples 0
+          bench=src/tunvless/tests/bench
+          mkdir results
+          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 16 --warmup 1 --latency-samples 10)
+          python3 -m unittest discover -s "$bench" -v
+          sudo python3 "$bench/reality.py" "${common[@]}" --output results/baseline \
+            --profile clean --streams 1 4 8 16 --duration 2 --repeat 3 --requests 50
+          sudo python3 "$bench/reality.py" "${common[@]}" --output results/shaped \
+            --profile wan loss slow --routing kernel --flow vision --streams 1 4 --workload https \
+            --direction duplex --repeat 1 --idle 0 16
+          sudo python3 "$bench/reality.py" "${common[@]}" --output results/syscalls \
+            --profile clean --routing kernel --flow vision --streams 4 --workload https \
+            --direction duplex --repeat 1 --syscalls
+          workers=(--profile clean --routing kernel --flow vision --streams 16 --workers 1 2 3 4 \
+                   --workload https --direction duplex --repeat 3)
+          sudo python3 "$bench/reality.py" "${common[@]}" "${workers[@]}" --output results/tun-workers
+          sudo python3 "$bench/kernel-workers.py" "${common[@]}" "${workers[@]}" --output results/tcp-workers
       - if: always()
         run: |
           if [ -d results ]; then
@@ -63,9 +75,9 @@ jobs:
             results/**/metadata.json
             results/**/iperf.json
             results/**/*.log
+            results/**/strace.txt
 
   splice:
-    if: false
     strategy:
       fail-fast: false
       matrix:
