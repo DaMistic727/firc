@@ -1,7 +1,7 @@
 name: tunvless Linux lab
 on:
   push:
-    branches: [perf/tunvless-bidir-lab]
+    branches: [perf/tunvless-bidir-timing]
   workflow_dispatch:
 permissions:
   contents: read
@@ -55,13 +55,22 @@ jobs:
           ./configure --disable-shared --enable-static
           make -j"$(nproc)"
           src/iperf3 --version
-      - name: Isolate native duplex by transport
+      - name: Time blocking sockets in the relay
         run: |
-          sudo env "PATH=$PWD/iperf-3.22.1/src:$PATH" python3 src/tunvless/tests/bench/bidir-isolate.py \
-            --xray ./xray --reality-py src/tunvless/tests/bench/reality.py \
-            --tunvless src/tunvless/out/tunvless --out results/isolate \
-            --path direct xray-tcp xray-vless xray-reality xray-vision tun-encrypted tun-vision kernel-encrypted kernel-vision \
-            --streams 4 --repeat 3 --xray-log info
+          cc -O2 -Wall -Wextra -Werror -fPIC -shared src/tunvless/tests/bench/socket-timing.c -ldl -o socket-timing.so
+          cat > timed-tunvless <<'SH'
+          #!/bin/sh
+          exec env LD_PRELOAD="$PWD/socket-timing.so" "$PWD/src/tunvless/out/tunvless" "$@"
+          SH
+          chmod +x timed-tunvless
+          for rate in unlimited paced; do
+            args=()
+            if [ "$rate" = paced ]; then args+=(--bitrate 80M); fi
+            sudo env "PATH=$PWD/iperf-3.22.1/src:$PATH" python3 src/tunvless/tests/bench/bidir-isolate.py \
+              --xray ./xray --reality-py src/tunvless/tests/bench/reality.py \
+              --tunvless ./timed-tunvless --out "results/$rate" \
+              --path tun-encrypted kernel-encrypted --streams 4 --repeat 2 --xray-log info "${args[@]}"
+          done
       - if: always()
         run: |
           if [ -d results ]; then
