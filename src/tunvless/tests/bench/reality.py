@@ -26,7 +26,8 @@ MASK = "mask.firc.test"
 SID = "0123456789abcdef"
 PORT = 18443
 REDIR = 3600
-ORIGIN = Path(__file__).resolve().parents[1] / "vision-origin.py"
+BENCH = Path(__file__).resolve().parent
+ORIGIN = BENCH.parent / "vision-origin.py"
 HZ = os.sysconf("SC_CLK_TCK")
 PROFILES = {
     # RTT ms, loss per direction %, bandwidth per direction Mbit/s.
@@ -120,7 +121,14 @@ def snapshot(pid):
         if key in ("VmRSS", "VmHWM", "Threads"):
             rss[key] = int(value.split()[0])
     host_cpu = Path("/proc/stat").read_text().splitlines()[0].split()
-    return dict(user_ticks=int(stat[11]), system_ticks=int(stat[12]),
+    threads = {}
+    for task in (proc / "task").iterdir():
+        try:
+            values = (task / "stat").read_text().rsplit(")", 1)[1].split()
+        except FileNotFoundError:
+            continue
+        threads[int(task.name)] = int(values[11]) + int(values[12])
+    return dict(user_ticks=int(stat[11]), system_ticks=int(stat[12]), thread_ticks=threads,
                 host_system_ticks=int(host_cpu[3]), host_softirq_ticks=int(host_cpu[7]),
                 rss_kib=rss["VmRSS"], peak_rss_kib=rss["VmHWM"],
                 threads=rss["Threads"], fds=len(list((proc / "fd").iterdir())))
@@ -305,9 +313,9 @@ table ip bench {{
             return observed
 
     def trial(self, label, binary, routing, flow, workers, profile, workload, direction, streams,
-              repetition, traced):
+              repetition, traced, idle):
         folder = self.folder / "-".join(map(str, (label, routing, flow, workers, profile, workload,
-                                                  direction, streams, repetition, int(traced))))
+                                                  direction, streams, idle, repetition, int(traced))))
         folder.mkdir()
         with ExitStack() as stack:
             self.start_server(stack, flow)
@@ -317,6 +325,15 @@ table ip bench {{
             observed = self.verify_mode(binary, routing, flow, workers, folder)
             log = folder / "tun.log"
             tun = self.start_tun(stack, binary, routing, flow, workers, log)
+            if idle:
+                held = folder / "idle.log"
+                holder = background(stack, self.client, held, sys.executable, BENCH / "hold-https.py",
+                                    TARGET, MASK, self.cert, str(idle))
+                def ready():
+                    if holder.poll() is not None:
+                        raise RuntimeError(f"idle clients failed, see {held}")
+                    return f"holding {idle}" in held.read_text()
+                wait_for(ready, f"{idle} idle HTTPS connections", timeout=self.args.timeout)
             self.workload(workload, direction, streams, folder, warm=True)
             tracer = None
             if traced:
@@ -332,6 +349,8 @@ table ip bench {{
             up, down, samples = self.workload(workload, direction, streams, folder)
             elapsed = time.monotonic() - started
             after = snapshot(tun.pid)
+            if idle and holder.poll() is not None:
+                raise RuntimeError(f"idle holder exited during workload, see {held}")
             net_after = namespace_stats(self.client, "bc0")
             syscall_count = None
             if tracer:
@@ -347,12 +366,15 @@ table ip bench {{
             user, system, host_system, host_softirq = (
                 (after[key] - before[key]) / HZ
                 for key in ("user_ticks", "system_ticks", "host_system_ticks", "host_softirq_ticks"))
+            per_thread = {tid: (ticks - before["thread_ticks"].get(tid, 0)) / HZ
+                          for tid, ticks in after["thread_ticks"].items()}
             result = dict(build=label, routing=routing, flow=flow, workers=workers, profile=profile,
-                          workload=workload, direction=direction, streams=streams,
+                          workload=workload, direction=direction, streams=streams, idle=idle,
                           repetition=repetition, traced=traced, vision_https_preflight=observed,
                           upload_bytes=up, download_bytes=down, seconds=elapsed,
                           upload_mbps=8e-6 * up / elapsed, download_mbps=8e-6 * down / elapsed,
                           process_user_s=user, process_system_s=system,
+                          thread_cpu_s=per_thread, main_thread_cpu_s=per_thread[tun.pid],
                           cpu_seconds_per_gib=(user + system) * 1024**3 / (up + down)
                           if workload != "short" else None,
                           host_system_s=host_system, host_softirq_s=host_softirq,
@@ -367,7 +389,7 @@ table ip bench {{
                 file.write(json.dumps(result) + "\n")
             print(json.dumps({key: result[key] for key in
                               ("build", "routing", "flow", "workers", "profile", "workload",
-                               "direction", "streams", "repetition", "download_mbps",
+                               "direction", "streams", "idle", "repetition", "download_mbps",
                                "upload_mbps", "cpu_seconds_per_gib", "peak_rss_kib", "traced")}),
                   flush=True)
 
@@ -393,6 +415,7 @@ def cli():
                    default=["download", "upload", "duplex"])
     p.add_argument("--profile", nargs="+", choices=PROFILES, default=list(PROFILES))
     p.add_argument("--streams", nargs="+", type=positive, default=[1, 4, 8, 16])
+    p.add_argument("--idle", nargs="+", type=int, default=[0], help="established HTTPS connections to hold")
     p.add_argument("--workers", nargs="+", type=int, choices=range(1, 5), default=[1])
     p.add_argument("--cpus", help="optional tunvless CPU affinity, e.g. 2-5")
     p.add_argument("--duration", type=positive, default=15, help="iperf3 duration in seconds")
@@ -413,6 +436,8 @@ def cli():
         if not binary.is_file() or not os.access(binary, os.X_OK):
             p.error(f"missing executable build: {binary}")
         args.builds[label] = binary
+    if any(n < 0 for n in args.idle):
+        p.error("--idle cannot be negative")
     if args.latency_samples < 0:
         p.error("--latency-samples cannot be negative")
     return args
@@ -448,8 +473,8 @@ def main():
     with ExitStack() as stack:
         lab = Lab(stack, args, args.output)
         dimensions = itertools.product(args.routing, args.flow, args.workers, args.profile,
-                                       args.workload, args.direction, args.streams)
-        for routing, flow, workers, profile, workload, direction, streams in dimensions:
+                                       args.workload, args.direction, args.streams, args.idle)
+        for routing, flow, workers, profile, workload, direction, streams, idle in dimensions:
             if workload == "short" and direction != "download":
                 continue
             for repetition in range(1, args.repeat + 1):
@@ -460,7 +485,7 @@ def main():
                     modes = (False, True) if args.syscalls else (False,)
                     for traced in modes:
                         lab.trial(label, binary, routing, flow, workers, profile, workload,
-                                  direction, streams, repetition, traced)
+                                  direction, streams, repetition, traced, idle)
 
 
 if __name__ == "__main__":
