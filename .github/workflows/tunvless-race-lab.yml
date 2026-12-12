@@ -18,11 +18,13 @@ jobs:
         run: |
           set -o pipefail
           mkdir diagnostics
+          result=0
           for test in tunnelmatch ctlmapmatch; do
             TSAN_OPTIONS=halt_on_error=1 timeout 180 "src/tunvless/out-tsan/tests/$test" \
-              >"diagnostics/$test.log" 2>&1 || { tail -60 "diagnostics/$test.log"; exit 1; }
+              >"diagnostics/$test.log" 2>&1 || { tail -60 "diagnostics/$test.log"; result=1; }
             tail -3 "diagnostics/$test.log"
           done
+          exit "$result"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
