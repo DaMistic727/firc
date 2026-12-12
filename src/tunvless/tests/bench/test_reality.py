@@ -28,6 +28,10 @@ class MetricsTests(unittest.TestCase):
                       "100.00    0.004657                   765         4 total"):
             self.assertEqual(strace_calls(heading + total), 765)
 
+    def test_strace_refuses_incomplete_output(self):
+        with self.assertRaisesRegex(ValueError, "missing its header or total"):
+            strace_calls("")
+
     def test_summary_separates_strace_and_builds(self):
         a = dict(build="a", traced=False, peak_rss_kib=120, latency={"p50_ms": 10})
         b = dict(a, traced=True, peak_rss_kib=1000)
