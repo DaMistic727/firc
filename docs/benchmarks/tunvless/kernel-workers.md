@@ -95,3 +95,41 @@ so old Keenetic-class 3.4 kernels cannot be assumed to provide it. A shared
 listener watched by several epoll instances likewise leaves the control work
 and coordinated listener shutdown unresolved. The single-acceptor design works
 with the mechanisms already used by tunvless. See the [Linux socket manual](https://man7.org/linux/man-pages/man7/socket.7.html).
+
+## Results
+
+Linux x86-64 and AArch64 Azure VMs. Median of three repetitions in each
+layout. Four HTTPS uploads and four downloads ran together, at 32 MiB per
+connection, through the same Xray and baseline tunvless binary. Throughput is
+the sum of application upload and download goodput. RSS is in MiB. For the
+sharded layout it is the sum of the processes' individual high-water marks.
+
+| Owners or TUN queues | AArch64 existing Gbit/s | AArch64 sharded Gbit/s | AArch64 sharded CPU s/GiB | AArch64 sharded peak RSS | x86-64 existing Gbit/s | x86-64 sharded Gbit/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4.24 | 4.01 | 1.68 | 6.80 | 2.34 | 2.14 |
+| 2 | 4.16 | 4.35 | 1.80 | 12.07 | 2.44 | 2.68 |
+| 3 | 4.19 | 5.22 | 1.48 | 16.99 | 2.50 | 2.64 |
+| 4 | 4.45 | 5.04 | 1.44 | 21.76 | 2.41 | 2.82 |
+
+The sharded trials recorded eight redirects on each repetition. The splits
+for two, three and four listeners were 4/4, 3/2/3 and 2/2/2/2. Every receiving
+owner consumed CPU time in the timed interval. The existing single process
+changed only its TUN queues, and its main thread remained the TCP relay owner.
+The measured three-owner AArch64 workload improved by 30% relative to one
+sharded owner. The fourth owner brought higher memory cost and a lower median
+rate on that runner. Separate processes and fixed run order make this a
+capacity experiment. A compact threaded implementation and a real SoC
+could produce a different scaling curve.
+[Raw measurements and Linux jobs](https://github.com/DaMistic727/firc/actions/runs/48990812714).
+
+ThreadSanitizer reported an existing redial fixture race between connector
+increments and a plain read of `g_rd_connects`. The P0-3 test fix uses atomic
+loads and resets of that counter. After the fix, `tunnelmatch` and
+`ctlmapmatch` passed under ThreadSanitizer.
+[Initial report](https://github.com/DaMistic727/firc/actions/runs/48990658019) ·
+[Passing rerun](https://github.com/DaMistic727/firc/actions/runs/48990990394).
+
+**GO for the sharding experiment. NO-GO for production multicore.** The
+test confirmed flow distribution and a VM scaling opportunity. Embedded
+memory and throughput, close ordering, and mixed-traffic behavior still
+need evidence from a single-process candidate.
