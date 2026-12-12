@@ -178,6 +178,7 @@ def checked_iperf(result, direction):
 
 class Lab:
     layout = "single"
+    routing_modes = ("tun", "kernel")
 
     def __init__(self, stack, args, folder):
         self.args, self.folder = args, folder
@@ -353,11 +354,15 @@ table ip bench {{
         up, down = self.https_bulk(direction, streams, folder)
         return up, down, None
 
+    def check_redirects(self, counters, expected, workers):
+        if sum(counters.values()) < expected:
+            raise RuntimeError(f"kernelTcp redirects {counters}, expected at least {expected}")
+
     def verify_mode(self, binary, routing, flow, workers, folder):
         with ExitStack() as stack:
             log = folder / "trace.log"
             self.start_tun(stack, binary, routing, flow, workers, log, trace=True)
-            self.https_bulk("duplex", 1, folder)
+            self.https_bulk("duplex", workers if self.layout != "single" else 1, folder)
             trace = log.read_text()
             observed = {side: f"{side} switched to direct copy" in trace
                         for side in ("client", "server")}
@@ -417,8 +422,11 @@ table ip bench {{
             redirect_chains = {chain: count - redirect_before.get(chain, 0)
                                for chain, count in redirect_after.items()}
             redirects = sum(redirect_chains.values()) if routing == "kernel" else None
-            if redirects == 0:
-                raise RuntimeError("measured workload missed the kernelTcp redirect")
+            if routing == "kernel":
+                expected = len(samples) if workload == "short" else streams * (2 if direction == "duplex" else 1)
+                if workload == "iperf":
+                    expected += 1  # iperf3 opens a control connection in addition to the test streams.
+                self.check_redirects(redirect_chains, expected, workers)
             if samples is None and self.args.latency_samples:
                 samples = self.short_requests(self.args.latency_samples, 1)
             user, system, host_system, host_softirq = (
@@ -465,13 +473,13 @@ def positive(value):
     return value
 
 
-def cli():
+def cli(lab_type=Lab):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--build", action="append", required=True, metavar="LABEL=PATH",
                    help="build label (include commit SHA) and path; repeat to compare builds")
     p.add_argument("--output", type=Path, required=True, help="new directory for results and logs")
     p.add_argument("--xray", default="xray", help="Xray path or command")
-    p.add_argument("--routing", nargs="+", choices=("tun", "kernel"), default=["tun", "kernel"])
+    p.add_argument("--routing", nargs="+", choices=lab_type.routing_modes, default=list(lab_type.routing_modes))
     p.add_argument("--flow", nargs="+", choices=("vision", "encrypted"), default=["vision", "encrypted"])
     p.add_argument("--workload", nargs="+", choices=("https", "iperf", "short"),
                    default=["https", "iperf", "short"])
@@ -516,7 +524,7 @@ def interrupted(sig, frame):
 
 
 def main(lab_type=Lab):
-    args = cli()
+    args = cli(lab_type)
     if sys.platform != "linux" or os.geteuid() != 0:
         raise RuntimeError("run on Linux as root with TUN and netns available")
     tools = ["ip", "ss", "tc", "nft", "curl", "iperf3", "openssl", "ethtool", "sysctl", args.xray]
