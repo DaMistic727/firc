@@ -208,6 +208,7 @@ int transport_write(struct transport *c, const unsigned char *d, size_t n) {
     return rc;
 }
 int transport_whole_writes(const struct transport *t) { (void)t; return g_whole; }
+const struct transport_ops tr_tcp = { .name = "tcp" };
 const struct transport_ops tr_grpc = { .name = "grpc" };
 int transport_read_zc(struct transport *c, unsigned char *buf, size_t cap,
                       const unsigned char **data, size_t *got) {
