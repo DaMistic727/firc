@@ -36,6 +36,10 @@ The experiment duplicates process-level memory, node state and connector pools,
 so its RSS is a bound for this topology. A thread implementation needs its own
 memory measurement. FakeIP and cross-owner control are outside this model.
 
+The HTTPS preflight checks Vision's direction markers in the combined trace.
+The timed trial verifies expected redirect counts and traffic on each listener
+when enough connections are opened.
+
 The comparison uses identical build hashes and workload parameters with two
 layouts. The baseline uses the existing `STEER_TUN_THREADS=1..4` in a single
 process. The experiment uses one process per listener. Compare rows of the same

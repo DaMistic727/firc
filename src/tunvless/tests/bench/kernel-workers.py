@@ -14,6 +14,10 @@ except ModuleNotFoundError as error:
     sys.exit("Set PYTHONPATH to src/tunvless/tests/bench from the P0-1 benchmark checkout.")
 
 
+if not hasattr(Lab, "check_redirects"):
+    sys.exit("This reality.py is too old for the worker experiment. See kernel-workers.md.")
+
+
 class ShardedLab(Lab):
     layout = "process-per-listener"
     routing_modes = ("kernel",)
