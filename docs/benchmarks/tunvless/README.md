@@ -107,3 +107,33 @@ The upstream [node speed test](https://github.com/hoaxisr/firc/pull/37) and
 different entry points. The active [health-selection PR](https://github.com/hoaxisr/firc/pull/56)
 and [bandwidth-selection PR](https://github.com/hoaxisr/firc/pull/57) change
 how the software selects nodes, while this lab holds the node fixed.
+
+## Captured baseline
+
+Production snapshot [424461c](https://github.com/hoaxisr/firc/tree/424461c1606d60e802f41e719d76be9e5d1bff8c).
+The workflow checked the production source, build scripts and Makefile
+against this SHA before running. The Ubuntu Linux x86-64 and AArch64 runners
+are Azure VMs. The results describe these VMs.
+
+The worker run also validated 100 sequential short HTTPS requests, a four-MiB
+HTTPS download with 16 established idle connections, a separate traced
+repetition, and a bidirectional encrypted iperf3 run with loss. The traced
+download issued 765 tunvless syscalls on x86-64 and 761 on AArch64. The run
+records the strace summary separately from the ordinary throughput samples.
+[Raw smoke and worker data](https://github.com/DaMistic727/firc/actions/runs/48990812714).
+
+All 24 shaped cases completed across the two runners, covering WAN, loss,
+and slow, at one and four HTTPS stream pairs with zero or 16 idle sessions.
+As an example, the AArch64 Vision/kernelTcp runs at four stream pairs and
+zero idle connections reported these aggregate rates. Each row is a single
+smoke repetition, so it only illustrates the workload at the specified profile.
+
+| Profile | Aggregate HTTPS goodput | tunvless CPU s/GiB |
+| --- | ---: | ---: |
+| wan | 240.0 Mbit/s | 2.88 |
+| loss | 53.0 Mbit/s | 2.88 |
+| slow | 6.6 Mbit/s | 5.12 |
+
+[Raw netem results](https://github.com/DaMistic727/firc/actions/runs/48989942900).
+That CI run also recorded an iperf3 3.16 multi-stream duplex results-exchange
+failure on the TUN route. A failed trial stays outside the throughput summary.
