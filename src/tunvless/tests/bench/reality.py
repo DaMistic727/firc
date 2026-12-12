@@ -176,6 +176,16 @@ def checked_iperf(result, direction):
     return upload, download
 
 
+def strace_calls(report):
+    rows = report.splitlines()
+    header = next(row for row in rows if "usecs/call" in row and row.endswith("syscall"))
+    # Older strace releases leave the usecs/call total blank.
+    start = header.index("usecs/call") + len("usecs/call")
+    end = header.index("calls", start) + len("calls")
+    total = next(row for row in rows if row.endswith(" total"))
+    return int(total[start:end])
+
+
 class Lab:
     layout = "single"
     routing_modes = ("tun", "kernel")
@@ -432,8 +442,7 @@ table ip bench {{
             if tracer:
                 stop(tracer, signal.SIGINT)
                 report = (folder / "strace.txt").read_text()
-                total = next(line.split() for line in report.splitlines() if line.endswith(" total"))
-                syscall_count = int(total[2])
+                syscall_count = strace_calls(report)
             redirect_after = self.redirected() if routing == "kernel" else {}
             redirect_chains = {chain: count - redirect_before.get(chain, 0)
                                for chain, count in redirect_after.items()}
