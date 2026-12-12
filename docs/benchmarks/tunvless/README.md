@@ -30,7 +30,10 @@ one or more of `--profile wan loss slow`. Use `--workload https` and
 `--workload iperf` to run a narrower matrix. For a sustained session, set
 `--workload iperf --duration 300`. For short connections, choose
 `--workload short --requests 1000`. Use `--idle 0 128` to test with and without
-128 established HTTPS sessions alongside the measured load. Start with a
+128 established HTTPS sessions alongside the measured load. Use short runs
+for idle scenarios. Baseline tunvless expires quiet connections after 120 s.
+The holder watches for closure and fails if a session expires during the trial.
+Start with a
 small matrix when validating a new lab. On shaped links, choose `--mib` and
 `--timeout` for the total payload across simultaneous streams.
 
