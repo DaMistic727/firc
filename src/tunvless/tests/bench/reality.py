@@ -282,6 +282,8 @@ table ip bench {{
                 "--check-url", f"https://{TARGET}:8443/"]
         if route:
             cmd += ["-r", TARGET + "/32"]
+        elif port is not None:
+            cmd += ["-a", f"203.0.113.{port - REDIR + 16}/32"]
         if port:
             cmd += ["--tcp-port", str(port)]
         tun = background(stack, self.client, log, *cmd, env=env)
@@ -336,17 +338,26 @@ table ip bench {{
             samples = list(pool.map(lambda _: self.https(1, "download")[2], range(count)))
         return samples
 
-    def iperf(self, direction, streams, seconds, folder):
+    def iperf(self, direction, streams, seconds, folder, warm):
         options = {"download": ["-R"], "upload": [], "duplex": ["--bidir"]}[direction]
-        raw = in_ns(self.client, "iperf3", "-J", "-c", TARGET, "-P", str(streams),
-                    "-t", str(seconds), *options, timeout=self.args.timeout + seconds)
-        (folder / "iperf.json").write_text(raw)
-        return checked_iperf(json.loads(raw), direction)
+        proc = subprocess.run(["ip", "netns", "exec", self.client, "iperf3", "-J",
+                               "-c", TARGET, "-P", str(streams), "-t", str(seconds), *options],
+                              text=True, capture_output=True, timeout=self.args.timeout + seconds)
+        path = folder / ("warm-iperf.json" if warm else "iperf.json")
+        path.write_text(proc.stdout)
+        if proc.stderr:
+            (folder / "iperf.log").write_text(proc.stderr)
+        try:
+            result = checked_iperf(json.loads(proc.stdout), direction)
+            proc.check_returncode()
+        except (ValueError, KeyError, subprocess.CalledProcessError) as error:
+            raise RuntimeError(f"iperf3 failed, see {path}: {error}") from error
+        return result
 
     def workload(self, workload, direction, streams, folder, warm=False):
         if workload == "iperf":
             duration = self.args.warmup if warm else self.args.duration
-            up, down = self.iperf(direction, streams, duration, folder)
+            up, down = self.iperf(direction, streams, duration, folder, warm)
             return up, down, None
         if workload == "short":
             samples = self.short_requests(max(streams, self.args.requests if not warm else streams), streams)
@@ -454,7 +465,7 @@ table ip bench {{
                           redirect_chains=redirect_chains, syscall_count=syscall_count,
                           latency=latency(samples) if samples else None,
                           latency_scope="during-short-workload" if workload == "short" else "after-bulk",
-                          expected_path="vision-direct" if flow == "vision" and workload != "iperf"
+                          expected_path="vision-inner-tls" if flow == "vision" and workload != "iperf"
                           else "reality-encrypted",
                           latency_samples_s=samples, log_dir=folder.name)
             with (self.folder / "results.jsonl").open("a") as file:
