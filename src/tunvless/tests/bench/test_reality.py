@@ -1,6 +1,6 @@
 import unittest
 
-from reality import checked_iperf, latency
+from reality import checked_iperf, latency, strace_calls
 from summary import estimate, groups
 
 
@@ -21,6 +21,12 @@ class MetricsTests(unittest.TestCase):
     def test_nearest_rank_latency(self):
         data = [ms / 1000 for ms in range(100, 0, -1)]
         self.assertEqual(latency(data), {"p50_ms": 50, "p95_ms": 95, "p99_ms": 99})
+
+    def test_strace_total_ignores_optional_usecs_per_call(self):
+        heading = "% time     seconds  usecs/call     calls    errors syscall\n"
+        for total in ("100.00    0.004657           6       765         4 total",
+                      "100.00    0.004657                   765         4 total"):
+            self.assertEqual(strace_calls(heading + total), 765)
 
     def test_summary_separates_strace_and_builds(self):
         a = dict(build="a", traced=False, peak_rss_kib=120, latency={"p50_ms": 10})
