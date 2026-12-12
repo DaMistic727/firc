@@ -53,8 +53,14 @@ def main():
         if traced:
             continue
         baseline = trials.get((*case, args.baseline, False), []) if build != args.baseline else []
-        measurements = [show(estimate(rows, metric), estimate(baseline, metric)) for metric in METRICS]
-        print("| " + " | ".join(("/".join(map(str, case)), build, str(len(rows)), *measurements)) + " |")
+        matched = baseline and {row["repetition"] for row in rows} == {
+            row["repetition"] for row in baseline}
+        relative_to = baseline if matched else []
+        measurements = [show(estimate(rows, metric), estimate(relative_to, metric)) for metric in METRICS]
+        samples = str(len(rows))
+        if args.baseline and build != args.baseline and not matched:
+            samples += " (unmatched)"
+        print("| " + " | ".join(("/".join(map(str, case)), build, samples, *measurements)) + " |")
     traced_runs = [(key, rows) for key, rows in sorted(trials.items()) if key[-1]]
     if traced_runs:
         print("\nSeparate strace runs, median syscall count\n")

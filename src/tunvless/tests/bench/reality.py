@@ -129,6 +129,8 @@ def process_snapshot(pid):
         key, value = line.split(":", 1)
         if key in ("VmRSS", "VmHWM", "Threads"):
             rss[key] = int(value.split()[0])
+    if not {"VmRSS", "VmHWM", "Threads"}.issubset(rss):
+        raise RuntimeError(f"tunvless process {pid} exited before the resource snapshot")
     threads = {}
     for task in (proc / "task").iterdir():
         try:
@@ -178,11 +180,13 @@ def checked_iperf(result, direction):
 
 def strace_calls(report):
     rows = report.splitlines()
-    header = next(row for row in rows if "usecs/call" in row and row.endswith("syscall"))
+    header = next((row for row in rows if "usecs/call" in row and row.endswith("syscall")), None)
+    total = next((row for row in rows if row.endswith(" total")), None)
+    if header is None or total is None:
+        raise ValueError("strace summary is missing its header or total")
     # Older strace releases leave the usecs/call total blank.
     start = header.index("usecs/call") + len("usecs/call")
     end = header.index("calls", start) + len("calls")
-    total = next(row for row in rows if row.endswith(" total"))
     return int(total[start:end])
 
 
@@ -485,13 +489,13 @@ table ip bench {{
                           expected_path="vision-inner-tls" if flow == "vision" and workload != "iperf"
                           else "reality-encrypted",
                           latency_samples_s=samples, log_dir=folder.name)
-            with (self.folder / "results.jsonl").open("a") as file:
-                file.write(json.dumps(result) + "\n")
-            print(json.dumps({key: result[key] for key in
-                              ("build", "routing", "flow", "workers", "profile", "workload",
-                               "direction", "streams", "idle", "repetition", "download_mbps",
-                               "upload_mbps", "cpu_seconds_per_gib", "peak_rss_kib", "traced")}),
-                  flush=True)
+        with (self.folder / "results.jsonl").open("a") as file:
+            file.write(json.dumps(result) + "\n")
+        print(json.dumps({key: result[key] for key in
+                          ("build", "routing", "flow", "workers", "profile", "workload",
+                           "direction", "streams", "idle", "repetition", "download_mbps",
+                           "upload_mbps", "cpu_seconds_per_gib", "peak_rss_kib", "traced")}),
+              flush=True)
 
 
 def positive(value):
