@@ -59,14 +59,14 @@ jobs:
             --workload short --direction download --requests 100
           sudo python3 "$bench/reality.py" "${common[@]}" --output results/iperf \
             --workload iperf --profile loss --direction duplex --warmup 1 --duration 5
-      - name: Verify two active sharded workers and quiet non-owner loops
+      - name: Capture 1–4 relay owners with a matching upstream control
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
           bench=src/tunvless/tests/bench
           common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 4 --latency-samples 0 \
-                  --profile clean --routing kernel --flow vision --streams 4 --workers 2 \
-                  --workload https --direction duplex --repeat 1)
+                  --profile clean --routing kernel --flow vision --streams 4 --workers 1 2 3 4 \
+                  --workload https --direction duplex --repeat 3 --mib 32 --timeout 90)
           sudo python3 "$bench/reality.py" "${common[@]}" --output results/tun-workers
           sudo python3 "$bench/kernel-workers.py" "${common[@]}" --output results/tcp-workers
       - if: always()
