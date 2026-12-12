@@ -1,0 +1,65 @@
+name: tunvless candidate checks
+
+on:
+  push:
+    branches: [perf/tunvless-candidate-check]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: ${{ matrix.label }} on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        candidate:
+          - d403c1d1ccbb9a5992852acc43c0a2b241eceb95
+          - 0eb8231b51420cd5b62bd89208a0c12dfc14b453
+        include:
+          - candidate: d403c1d1ccbb9a5992852acc43c0a2b241eceb95
+            label: vision
+          - candidate: 0eb8231b51420cd5b62bd89208a0c12dfc14b453
+            label: workers
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.candidate }}
+
+      - name: Install Linux test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables bc wget python3 python3-cryptography iproute2
+
+      - name: Run tunvless unit tests
+        run: make -C src/tunvless -j4 unit-test
+
+      - name: Build production binary with warnings as errors
+        if: ${{ !cancelled() }}
+        id: build
+        run: |
+          make -C src/tunvless fetch
+          make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror
+
+      - name: Test redirected TCP, FakeIP and control on the native kernel
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.label != 'vision' }}
+        working-directory: src/tunvless
+        run: sudo env STEER_KERNEL_TCP_WORKERS=4 sh tests/control.sh
+
+      - name: Test existing TUN TCP half-close, UDP and failover
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: src/tunvless
+        shell: bash
+        run: |
+          for test in run-tunnel-fin.sh run-udp.sh failover.sh; do
+            sudo env STEER_KERNEL_TCP_WORKERS=4 STEER_VISION_SPLICE=1 sh "tests/$test"
+          done
+
+      - name: Address and undefined behavior sanitizers on relay tests
+        if: ${{ !cancelled() }}
+        working-directory: src/tunvless
+        run: make -j4 O=out-san SANITIZE=address,undefined unit-test
