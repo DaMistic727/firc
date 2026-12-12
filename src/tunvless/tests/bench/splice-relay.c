@@ -35,7 +35,7 @@ struct flow {
 static int pipe_size;
 static struct {
     uint64_t spliced, copied, fallbacks, source_waits, dest_waits, partial_writes, pipes;
-    size_t capacity, peak_capacity;
+    size_t capacity, peak_capacity, fds, peak_fds;
     int min_capacity, max_capacity;
 } stats;
 
@@ -44,6 +44,7 @@ static void pipe_release(struct leg *leg) {
     close(leg->pipe[1]);
     leg->pipe[0] = leg->pipe[1] = -1;
     stats.capacity -= (size_t)leg->capacity;
+    stats.fds -= 2;
 }
 
 static int pipe_open(struct leg *leg) {
@@ -52,6 +53,8 @@ static int pipe_open(struct leg *leg) {
         leg->copying = true;
         return 0;
     }
+    stats.fds += 2;
+    if (stats.fds > stats.peak_fds) stats.peak_fds = stats.fds;
     if (pipe_size && fcntl(leg->pipe[0], F_SETPIPE_SZ, pipe_size) < 0) return -1;
     int capacity = fcntl(leg->pipe[0], F_GETPIPE_SZ);
     if (capacity < 0) return -1;
@@ -148,6 +151,7 @@ static void release(struct flow *flow) {
     for (unsigned side = 0; side < 2; side++) {
         struct leg *leg = &flow->out[side];
         close(flow->fd[side]);
+        stats.fds--;
         flow->fd[side] = -1;
         if (leg->pipe[0] >= 0) pipe_release(leg);
         free(leg->buf);
@@ -217,6 +221,7 @@ int main(int argc, char **argv) {
             }
         }
     }
+    stats.fds = stats.peak_fds = 2 * (size_t)count + 1;   /* sockets and epoll */
     puts("ready");
     fflush(stdout);
     int rc = relay(ep, flows, count), error = errno;
@@ -229,8 +234,8 @@ int main(int argc, char **argv) {
     printf("{\"spliced_bytes\":%" PRIu64 ",\"copied_bytes\":%" PRIu64
            ",\"fallbacks\":%" PRIu64 ",\"source_eagain\":%" PRIu64 ",\"dest_eagain\":%" PRIu64
            ",\"partial_writes\":%" PRIu64 ",\"pipes_opened\":%" PRIu64
-           ",\"min_pipe_capacity\":%d,\"max_pipe_capacity\":%d,\"peak_pipe_capacity\":%zu}\n",
+           ",\"min_pipe_capacity\":%d,\"max_pipe_capacity\":%d,\"peak_pipe_capacity\":%zu,\"peak_relay_fds\":%zu,\"remaining_relay_fds\":%zu}\n",
            stats.spliced, stats.copied, stats.fallbacks, stats.source_waits, stats.dest_waits,
-           stats.partial_writes, stats.pipes, stats.min_capacity, stats.max_capacity, stats.peak_capacity);
+           stats.partial_writes, stats.pipes, stats.min_capacity, stats.max_capacity, stats.peak_capacity, stats.peak_fds, stats.fds - 1);
     return 0;
 }

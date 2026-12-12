@@ -5,7 +5,6 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
-import os
 import platform
 import random
 import resource
@@ -113,7 +112,6 @@ def run(args, mode, repetition):
                 raise RuntimeError("relay failed to register its sockets")
         driver_start = time.process_time()
         start = time.monotonic()
-        observed_fds = 0
         try:
             if args.reset:
                 # An abortive client close must produce an error, never a successful EOF.
@@ -126,18 +124,11 @@ def run(args, mode, repetition):
                 return dict(mode=mode, repetition=repetition, reset=True)
             until = start + args.timeout
             read_at = start + args.stall_ms / 1000
-            sampling_at = start
             active = [endpoint for endpoint, _ in endpoints]
             while active:
                 now = time.monotonic()
                 if now >= until:
                     raise TimeoutError("relay stalled")
-                if now >= sampling_at and proc.poll() is None:
-                    try:
-                        observed_fds = max(observed_fds, len(os.listdir(f"/proc/{proc.pid}/fd")))
-                    except FileNotFoundError:
-                        pass
-                    sampling_at = now + 0.05
                 for endpoint in active:
                     mask = endpoint.interests(now >= read_at)
                     key = sel.get_map().get(endpoint.sock.fileno())
@@ -164,6 +155,8 @@ def run(args, mode, repetition):
         user, system = after.ru_utime - before.ru_utime, after.ru_stime - before.ru_stime
         nbytes = sum(endpoint.received for endpoint, _ in endpoints)
         counters = json.loads(proc.stdout.readline())
+        if counters["remaining_relay_fds"]:
+            raise RuntimeError(f"relay did not release its socket or pipe FDs: {counters}")
         expected_spliced = nbytes if mode == "splice" else 0
         if counters["spliced_bytes"] != expected_spliced or counters["copied_bytes"] != nbytes - expected_spliced:
             raise RuntimeError(f"mismatched relay path or byte counts: {counters}")
@@ -174,7 +167,7 @@ def run(args, mode, repetition):
                     bytes=nbytes, seconds=elapsed, mbps=nbytes * 8e-6 / elapsed,
                     relay_user_s=user, relay_system_s=system,
                     relay_cpu_s_per_gib=(user + system) * 1024**3 / nbytes,
-                    relay_fds_sample_max=observed_fds, driver_cpu_s=driver_cpu, counters=counters,
+                    driver_cpu_s=driver_cpu, counters=counters,
                     machine=platform.machine(),
                     kernel=platform.release())
 
