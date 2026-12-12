@@ -7,7 +7,8 @@ from pathlib import Path
 from statistics import median
 
 DIMENSIONS = ("layout", "routing", "flow", "workers", "profile", "workload", "direction", "streams", "idle")
-METRICS = ("download_mbps", "upload_mbps", "cpu_seconds_per_gib", "peak_rss_kib",
+METRICS = ("download_mbps", "upload_mbps", "cpu_seconds_per_gib", "requests_per_s",
+           "cpu_ms_per_request", "peak_rss_kib",
            "process_system_s", "host_system_s", "host_softirq_s", "client_tcp_retransmits",
            "server_tcp_retransmits", "p50_ms", "p95_ms", "p99_ms")
 

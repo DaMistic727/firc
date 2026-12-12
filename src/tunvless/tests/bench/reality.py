@@ -453,6 +453,9 @@ table ip bench {{
             result = dict(build=label, layout=self.layout, routing=routing, flow=flow, workers=workers, profile=profile,
                           workload=workload, direction=direction, streams=streams, idle=idle,
                           repetition=repetition, traced=traced, vision_https_preflight=observed,
+                          requests_per_s=len(samples) / elapsed if workload == "short" else None,
+                          cpu_ms_per_request=(user + system) * 1000 / len(samples)
+                          if workload == "short" else None,
                           upload_bytes=up, download_bytes=down, seconds=elapsed,
                           upload_mbps=8e-6 * up / elapsed, download_mbps=8e-6 * down / elapsed,
                           process_user_s=user, process_system_s=system,

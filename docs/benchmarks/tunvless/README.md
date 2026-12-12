@@ -79,7 +79,8 @@ python3 -m unittest discover -s src/tunvless/tests/bench -v
 - RSS before and after the transfer and `VmHWM` are process memory. `VmHWM`
   includes startup and warmup. Kernel socket, TUN and pipe memory is outside
   RSS. CPU tick resolution limits the accuracy of very short samples.
-- Short-connection latency measures complete HTTPS requests. Bulk cases
+- Short-connection latency measures complete HTTPS requests. Those trials
+  report request rate and tunvless CPU time per completed request. Bulk cases
   report a separate serial HTTPS probe after the timed transfer, with
   nearest-rank p50, p95 and p99. Keep enough samples for tail estimates.
   `--syscalls` repeats the trial under strace and keeps those counts out
