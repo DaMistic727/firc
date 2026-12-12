@@ -220,7 +220,10 @@ class Lab:
                                                                  "serverNames": [MASK],
                                                                  "privateKey": self.private,
                                                                  "shortIds": [SID]}}}],
-            "outbounds": [{"protocol": "freedom"}],
+            "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
+                {"action": "allow", "network": "tcp", "ip": [TARGET], "port": "5201,8443"},
+                {"action": "block", "delay": 0},
+            ]}}],
         }
         cfg = self.folder / "xray.json"
         cfg.write_text(json.dumps(config))
@@ -274,7 +277,8 @@ table ip bench {{
         if trace:
             env["STEER_TUN_TRACE"] = "1"
         cmd = ["taskset", "-c", self.args.cpus] if self.args.cpus else []
-        cmd += [binary, link, "-d", dev, "--interval", "3600"]
+        cmd += [binary, link, "-d", dev, "--interval", "3600",
+                "--check-url", f"https://{TARGET}:8443/"]
         if route:
             cmd += ["-r", TARGET + "/32"]
         if port:
