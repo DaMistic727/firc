@@ -1,7 +1,7 @@
 name: tunvless Linux lab
 on:
   push:
-    branches: [perf/tunvless-linux-matrix]
+    branches: [perf/tunvless-linux-iperf]
   workflow_dispatch:
 permissions:
   contents: read
@@ -46,30 +46,42 @@ jobs:
           git diff --exit-code 424461c1606d60e802f41e719d76be9e5d1bff8c -- src/tunvless/src src/tunvless/build src/tunvless/Makefile
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           mkdir results
-      - name: Measure HTTPS across both routing and REALITY modes
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      - name: Build pinned iperf3 for a bidirectional cross-check
+        run: |
+          curl -fsSL --retry 3 https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz -o iperf-3.22.1.tar.gz
+          printf '%s  %s\n' de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9 iperf-3.22.1.tar.gz | sha256sum -c
+          tar -xzf iperf-3.22.1.tar.gz
+          cd iperf-3.22.1
+          ./configure --disable-shared --enable-static
+          make -j"$(nproc)"
+          src/iperf3 --version
+      - name: Compare raw TCP and REALITY using the same iperf3 build
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
-          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
-            --build "$base=src/tunvless/out/tunvless" --output results/https \
-            --profile clean --streams 1 4 8 16 --workload https --repeat 3 \
-            --timeout 30 --mib 16 --latency-samples 5 --keep-going
-      - name: Exercise all iperf transport and stream combinations
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          base=424461c1606d60e802f41e719d76be9e5d1bff8c
-          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
-            --build "$base=src/tunvless/out/tunvless" --output results/iperf \
-            --profile clean --streams 1 4 8 16 --workload iperf --repeat 1 \
-            --timeout 12 --mib 1 --latency-samples 0 --duration 1 --warmup 1 --keep-going
-      - name: Check WAN, loss and slow profiles
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          base=424461c1606d60e802f41e719d76be9e5d1bff8c
-          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
-            --build "$base=src/tunvless/out/tunvless" --output results/netem \
-            --profile wan loss slow --routing kernel --flow vision --streams 1 4 --workload https \
-            --direction duplex --repeat 1 --timeout 30 --mib 2 --latency-samples 5 --keep-going
+          bench=src/tunvless/tests/bench
+          sudo env "PATH=$PWD/iperf-3.22.1/src:$PATH" "PYTHONPATH=$PWD/$bench" python3 - <<'PYTHON'
+          from contextlib import ExitStack
+          from pathlib import Path
+          from reality import setup_network, background, in_ns, run, wait_for, TARGET, SERVER, CLIENT, checked_iperf
+          import json
+
+          out = Path("results/direct")
+          out.mkdir()
+          with ExitStack() as stack:
+              client, server, router = setup_network(stack)
+              run("ip", "-n", router, "route", "add", TARGET + "/32", "via", SERVER)
+              run("ip", "-n", client, "route", "add", TARGET + "/32", "via", "10.93.0.1")
+              background(stack, server, out / "server.log", "iperf3", "-s", "-B", TARGET)
+              wait_for(lambda: f"{TARGET}:5201" in in_ns(server, "ss", "-ltn"), "direct iperf3 server")
+              for streams in (1, 4, 8, 16):
+                  raw = in_ns(client, "iperf3", "-J", "-c", TARGET, "-P", str(streams), "-t", "1", "--bidir")
+                  (out / f"iperf-{streams}.json").write_text(raw)
+                  checked_iperf(json.loads(raw), "duplex")
+          PYTHON
+          sudo env "PATH=$PWD/iperf-3.22.1/src:$PATH" python3 "$bench/reality.py" --xray ./xray \
+            --build "$base=src/tunvless/out/tunvless" --output results/iperf-new \
+            --profile clean --streams 1 4 8 16 --workload iperf --direction duplex --repeat 1 \
+            --timeout 15 --mib 1 --latency-samples 0 --duration 1 --warmup 1 --keep-going
       - if: always()
         run: |
           if [ -d results ]; then
@@ -83,6 +95,6 @@ jobs:
           path: |
             results/**/*.jsonl
             results/**/metadata.json
-            results/**/*iperf.json
+            results/**/*iperf*.json
             results/**/*.log
             results/**/strace.txt
