@@ -1,0 +1,55 @@
+name: tunvless Linux lab
+on:
+  push:
+    branches: [perf/tunvless-linux-lab]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+            asset: Xray-linux-64.zip
+            sha: b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            asset: Xray-linux-arm64-v8a.zip
+            sha: 64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iperf3 strace
+          sudo modprobe sch_netem
+      - name: Fetch pinned Xray release
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          curl -fsSL --retry 3 "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/$ASSET" -o "$ASSET"
+          printf '%s  %s\n' "$SHA" "$ASSET" | sha256sum -c
+          unzip -o "$ASSET" xray
+      - run: make -C src/tunvless fetch
+      - run: make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror
+      - name: Run baseline with unchanged production sources
+        run: |
+          base=424461c1606d60e802f41e719d76be9e5d1bff8c
+          git diff --exit-code "$base" -- src/tunvless/src src/tunvless/build src/tunvless/Makefile
+          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
+            --build "$base=src/tunvless/out/tunvless" --output results \
+            --profile clean --streams 1 4 --mib 16 --duration 3 --warmup 1 \
+            --repeat 3 --requests 50 --latency-samples 20
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-${{ matrix.arch }}
+          path: |
+            results/**/*.json*
+            results/**/*.log
