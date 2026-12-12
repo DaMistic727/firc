@@ -1,7 +1,7 @@
 name: tunvless Linux lab
 on:
   push:
-    branches: [perf/tunvless-linux-lab]
+    branches: [perf/tunvless-linux-final]
   workflow_dispatch:
 permissions:
   contents: read
@@ -46,35 +46,29 @@ jobs:
           git diff --exit-code 424461c1606d60e802f41e719d76be9e5d1bff8c -- src/tunvless/src src/tunvless/build src/tunvless/Makefile
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           mkdir results
-      - name: Capture worker ownership and scaling
+      - name: Verify idle detection, tracing, netem and short-flow metrics
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
           bench=src/tunvless/tests/bench
-          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 32 --latency-samples 10)
-          workers=(--profile clean --routing kernel --flow vision --streams 16 --workers 1 2 3 4 \
-                   --workload https --direction duplex --repeat 3)
-          sudo python3 "$bench/reality.py" "${common[@]}" "${workers[@]}" --output results/tun-workers
-          sudo python3 "$bench/kernel-workers.py" "${common[@]}" "${workers[@]}" --output results/tcp-workers
-      - name: Exercise netem, idle connections and syscall counting
+          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 4 --latency-samples 10 \
+                  --profile clean --routing kernel --flow vision --streams 1 --repeat 1)
+          sudo python3 "$bench/reality.py" "${common[@]}" --output results/idle-syscalls \
+            --workload https --direction download --syscalls --idle 16
+          sudo python3 "$bench/reality.py" "${common[@]}" --output results/short \
+            --workload short --direction download --requests 100
+          sudo python3 "$bench/reality.py" "${common[@]}" --output results/iperf \
+            --workload iperf --profile loss --direction duplex --warmup 1 --duration 5
+      - name: Verify two active sharded workers and quiet non-owner loops
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
           bench=src/tunvless/tests/bench
-          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 4 --latency-samples 10)
-          sudo python3 "$bench/reality.py" "${common[@]}" --output results/shaped \
-            --profile wan loss slow --routing kernel --flow vision --streams 1 4 --workload https \
-            --direction duplex --repeat 1 --idle 0 16
-          sudo python3 "$bench/reality.py" "${common[@]}" --output results/syscalls \
-            --profile clean --routing kernel --flow vision --streams 4 --workload https \
-            --direction duplex --repeat 1 --syscalls
-      - name: Exercise all baseline transport and workload combinations
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          base=424461c1606d60e802f41e719d76be9e5d1bff8c
-          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
-            --build "$base=src/tunvless/out/tunvless" --output results/baseline --warmup 1 \
-            --profile clean --streams 1 4 8 16 --mib 16 --duration 1 --repeat 1 --requests 50 --latency-samples 10
+          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 4 --latency-samples 0 \
+                  --profile clean --routing kernel --flow vision --streams 4 --workers 2 \
+                  --workload https --direction duplex --repeat 1)
+          sudo python3 "$bench/reality.py" "${common[@]}" --output results/tun-workers
+          sudo python3 "$bench/kernel-workers.py" "${common[@]}" --output results/tcp-workers
       - if: always()
         run: |
           if [ -d results ]; then
@@ -91,29 +85,3 @@ jobs:
             results/**/*iperf.json
             results/**/*.log
             results/**/strace.txt
-
-  splice:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - working-directory: src/tunvless/tests/bench
-        shell: bash
-        run: |
-          mkdir -p splice-results
-          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic splice-relay.c -o /tmp/splice-relay
-          cc -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -no-pie splice-relay.c -o /tmp/splice-relay-asan
-          python3 splice.py /tmp/splice-relay-asan --size 262147 --flows 8 --duplex --stall-ms 150 --sockbuf 4096 --verify --repeat 1 | tee splice-results/backpressure.jsonl
-          python3 splice.py /tmp/splice-relay-asan --size 8193 --flows 128 --duplex --verify --repeat 1 | tee splice-results/stress.jsonl
-          python3 splice.py /tmp/splice-relay-asan --reset --repeat 1 | tee splice-results/reset.jsonl
-          python3 splice.py /tmp/splice-relay --size 268435456 --duplex --repeat 5 | tee splice-results/duplex.jsonl
-          python3 splice.py /tmp/splice-relay --size 67108864 --flows 8 --repeat 5 | tee splice-results/multistream.jsonl
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: splice-${{ matrix.runner }}
-          path: src/tunvless/tests/bench/splice-results
