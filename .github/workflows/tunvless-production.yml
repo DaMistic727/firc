@@ -1,0 +1,121 @@
+name: tunvless production A/B lab
+
+on:
+  push:
+    branches: [perf/tunvless-production-lab]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 424461c1606d60e802f41e719d76be9e5d1bff8c
+  VISION: ''
+  WORKERS: ''
+  COMBINED: ''
+
+jobs:
+  linux:
+    name: A/B on ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86-64
+            asset: Xray-linux-64.zip
+            sha: b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            asset: Xray-linux-arm64-v8a.zip
+            sha: 64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iperf3 strace ethtool
+          sudo modprobe sch_netem
+
+      - name: Fetch and verify Xray
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha }}
+        run: |
+          curl -fsSL --retry 3 "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/$ASSET" -o "$ASSET"
+          printf '%s  %s\n' "$SHA256" "$ASSET" | sha256sum -c
+          unzip -o "$ASSET" xray
+
+      - name: Build each pinned variant
+        shell: bash
+        run: |
+          python3 -m unittest discover -s src/tunvless/tests/bench -v
+          make -C src/tunvless fetch
+          mkdir results
+          for label in BASELINE VISION WORKERS COMBINED; do
+            sha=${!label}
+            [ -n "$sha" ] || continue
+            git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
+            source="$RUNNER_TEMP/$label/src/tunvless"
+            ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
+            make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror
+            sha256sum "$source/out/tunvless"
+            printf '%s %s\n' "$label" "$sha" >> results/variants.txt
+          done
+
+      - name: Capture clean HTTPS A/B
+        shell: bash
+        run: |
+          args=(--build "baseline=$RUNNER_TEMP/BASELINE/src/tunvless/out/tunvless")
+          if [ -n "$COMBINED" ]; then
+            args+=(
+              --build "vision=$RUNNER_TEMP/VISION/src/tunvless/out/tunvless"
+              --build "multicore=$RUNNER_TEMP/WORKERS/src/tunvless/out/tunvless"
+              --build "combined=$RUNNER_TEMP/COMBINED/src/tunvless/out/tunvless"
+              --build-env vision:STEER_VISION_SPLICE=1
+              --build-env multicore:STEER_KERNEL_TCP_WORKERS=4
+              --build-env combined:STEER_VISION_SPLICE=1
+              --build-env combined:STEER_KERNEL_TCP_WORKERS=4
+              --require-log 'vision=Vision splice rx payload'
+              --require-log 'vision=Vision splice tx payload'
+              --require-log 'multicore=kernel TCP workers: 4'
+              --require-log 'multicore=kernel TCP worker [1-3] opened a redirected flow'
+              --require-log 'combined=Vision splice rx payload'
+              --require-log 'combined=Vision splice tx payload'
+              --require-log 'combined=kernel TCP workers: 4'
+              --require-log 'combined=kernel TCP worker [1-3] opened a redirected flow'
+            )
+            workload=(--streams 1 4 16 --mib 32 --repeat 3 --latency-samples 20)
+          else
+            workload=(--streams 4 --mib 8 --repeat 1 --latency-samples 3)
+          fi
+          common=(--routing kernel --flow vision --workload https --direction duplex
+                  --cgroup-root /sys/fs/cgroup --xray ./xray --timeout 90 --keep-going)
+          sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" "${workload[@]}" \
+            --profile clean --output results/clean
+          if [ -n "$COMBINED" ]; then
+            sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
+              --streams 4 --mib 8 --repeat 3 --latency-samples 20 --profile loss --output results/loss
+          fi
+
+      - name: Make lab logs available to the artifact collector
+        if: always()
+        run: |
+          if [ -d results ]; then
+            sudo find results -type d -exec chmod a+rx {} +
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: production-ab-${{ matrix.arch }}
+          path: |
+            results/**/*.jsonl
+            results/**/metadata.json
+            results/**/*.log
+            results/**/*.txt
