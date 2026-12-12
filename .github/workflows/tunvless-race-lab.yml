@@ -1,0 +1,47 @@
+name: tunvless sanitizer and cross-compiler lab
+on:
+  push:
+    branches: [perf/tunvless-sanitizers]
+permissions:
+  contents: read
+
+jobs:
+  threads:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          make -C src/tunvless -j3 O=out-tsan SANITIZE=thread \
+            out-tsan/tests/tunnelmatch out-tsan/tests/ctlmapmatch
+      - name: Run existing connector and control tests under ThreadSanitizer
+        run: |
+          set -o pipefail
+          mkdir diagnostics
+          for test in tunnelmatch ctlmapmatch; do
+            TSAN_OPTIONS=halt_on_error=1 timeout 180 "src/tunvless/out-tsan/tests/$test" \
+              >"diagnostics/$test.log" 2>&1 || { tail -60 "diagnostics/$test.log"; exit 1; }
+            tail -3 "diagnostics/$test.log"
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-diagnostics
+          path: diagnostics
+
+  splice-cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mips-linux-gnu gcc-mipsel-linux-gnu \
+            gcc-aarch64-linux-gnu libc6-dev-mips-cross libc6-dev-mipsel-cross libc6-dev-arm64-cross
+      - working-directory: src/tunvless/tests/bench
+        run: |
+          for target in mips mipsel aarch64; do
+            "$target-linux-gnu-gcc" -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+              splice-relay.c -o "/tmp/splice-relay-$target"
+            file "/tmp/splice-relay-$target"
+          done
