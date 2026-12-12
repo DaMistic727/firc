@@ -68,7 +68,7 @@ def stop(proc, sig=signal.SIGTERM):
 
 
 def background(stack, ns, log, *argv, env=None):
-    with log.open("wb") as file:
+    with log.open("ab") as file:
         proc = subprocess.Popen(["ip", "netns", "exec", ns, *argv],
                                 stdin=subprocess.DEVNULL, stdout=file, stderr=file, env=env)
     stack.callback(stop, proc)
@@ -112,7 +112,7 @@ def namespace_stats(ns, dev):
     return result
 
 
-def snapshot(pid):
+def process_snapshot(pid):
     proc = Path(f"/proc/{pid}")
     stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
     rss = {}
@@ -120,7 +120,6 @@ def snapshot(pid):
         key, value = line.split(":", 1)
         if key in ("VmRSS", "VmHWM", "Threads"):
             rss[key] = int(value.split()[0])
-    host_cpu = Path("/proc/stat").read_text().splitlines()[0].split()
     threads = {}
     for task in (proc / "task").iterdir():
         try:
@@ -129,9 +128,21 @@ def snapshot(pid):
             continue
         threads[int(task.name)] = int(values[11]) + int(values[12])
     return dict(user_ticks=int(stat[11]), system_ticks=int(stat[12]), thread_ticks=threads,
-                host_system_ticks=int(host_cpu[3]), host_softirq_ticks=int(host_cpu[7]),
                 rss_kib=rss["VmRSS"], peak_rss_kib=rss["VmHWM"],
                 threads=rss["Threads"], fds=len(list((proc / "fd").iterdir())))
+
+
+def snapshot(pids):
+    result = {}
+    for pid in pids:
+        for key, value in process_snapshot(pid).items():
+            if key == "thread_ticks":
+                result.setdefault(key, {}).update(value)
+            else:
+                result[key] = result.get(key, 0) + value
+    cpu = Path("/proc/stat").read_text().splitlines()[0].split()
+    result.update(host_system_ticks=int(cpu[3]), host_softirq_ticks=int(cpu[7]))
+    return result
 
 
 def latency(samples):
@@ -157,6 +168,8 @@ def checked_iperf(result, direction):
 
 
 class Lab:
+    layout = "single"
+
     def __init__(self, stack, args, folder):
         self.args, self.folder = args, folder
         self.client, self.server = setup_network(stack)
@@ -223,7 +236,7 @@ table ip bench {{
         return sum(expr["counter"]["packets"] for item in rules["nftables"]
                    for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
 
-    def start_tun(self, stack, binary, routing, flow, workers, log, trace=False):
+    def start_process(self, stack, binary, flow, workers, log, trace, dev, port, route):
         link = (f"vless://{self.uuid}@{SERVER}:{PORT}?type=tcp&security=reality"
                 f"&sni={MASK}&pbk={self.public}&sid={SID}&fp=chrome")
         if flow == "vision":
@@ -233,17 +246,26 @@ table ip bench {{
         if trace:
             env["STEER_TUN_TRACE"] = "1"
         cmd = ["taskset", "-c", self.args.cpus] if self.args.cpus else []
-        cmd += [binary, link, "-d", "vl", "-r", TARGET + "/32", "--interval", "3600"]
-        if routing == "kernel":
-            cmd += ["--tcp-port", str(REDIR)]
+        cmd += [binary, link, "-d", dev, "--interval", "3600"]
+        if route:
+            cmd += ["-r", TARGET + "/32"]
+        if port:
+            cmd += ["--tcp-port", str(port)]
         tun = background(stack, self.client, log, *cmd, env=env)
-        wait_for(lambda: "dev vl" in run("ip", "-n", self.client, "route", "show", TARGET + "/32"),
-                 "tunvless route")
-        if routing == "kernel":
-            self.listen(self.client, f"0.0.0.0:{REDIR}")
+        if route:
+            wait_for(lambda: f"dev {dev}" in run("ip", "-n", self.client, "route", "show", TARGET + "/32"),
+                     f"tunvless route on {dev}")
+        if port:
+            self.listen(self.client, f"0.0.0.0:{port}")
+        return tun.pid
+
+    def start_tun(self, stack, binary, routing, flow, workers, log, trace=False):
+        port = REDIR if routing == "kernel" else None
+        pid = self.start_process(stack, binary, flow, workers, log, trace, "vl", port, True)
+        if port:
             self.redirect(True)
             stack.callback(self.redirect, False)
-        return tun
+        return [pid]
 
     def https(self, size, direction, upload=None, output=None):
         opts = ["--output", str(output or "/dev/null")]
@@ -324,7 +346,7 @@ table ip bench {{
             # Verify transitions on separate connections with trace logging disabled for timing.
             observed = self.verify_mode(binary, routing, flow, workers, folder)
             log = folder / "tun.log"
-            tun = self.start_tun(stack, binary, routing, flow, workers, log)
+            pids = self.start_tun(stack, binary, routing, flow, workers, log)
             if idle:
                 held = folder / "idle.log"
                 holder = background(stack, self.client, held, sys.executable, BENCH / "hold-https.py",
@@ -338,17 +360,18 @@ table ip bench {{
             tracer = None
             if traced:
                 tracer = subprocess.Popen(["strace", "-f", "-c", "-o", str(folder / "strace.txt"),
-                                           "-p", str(tun.pid)], stderr=subprocess.DEVNULL)
+                                           *itertools.chain.from_iterable(("-p", str(pid)) for pid in pids)],
+                                          stderr=subprocess.DEVNULL)
                 stack.callback(stop, tracer, signal.SIGINT)
-                wait_for(lambda: re.search(r"^TracerPid:\s+[1-9]", Path(
-                    f"/proc/{tun.pid}/status").read_text(), re.M), "strace attachment")
-            before = snapshot(tun.pid)
+                wait_for(lambda: all(re.search(r"^TracerPid:\s+[1-9]", Path(
+                    f"/proc/{pid}/status").read_text(), re.M) for pid in pids), "strace attachment")
+            before = snapshot(pids)
             net_before = namespace_stats(self.client, "bc0")
             redirects = self.redirected() if routing == "kernel" else 0
             started = time.monotonic()
             up, down, samples = self.workload(workload, direction, streams, folder)
             elapsed = time.monotonic() - started
-            after = snapshot(tun.pid)
+            after = snapshot(pids)
             if idle and holder.poll() is not None:
                 raise RuntimeError(f"idle holder exited during workload, see {held}")
             net_after = namespace_stats(self.client, "bc0")
@@ -368,13 +391,14 @@ table ip bench {{
                 for key in ("user_ticks", "system_ticks", "host_system_ticks", "host_softirq_ticks"))
             per_thread = {tid: (ticks - before["thread_ticks"].get(tid, 0)) / HZ
                           for tid, ticks in after["thread_ticks"].items()}
-            result = dict(build=label, routing=routing, flow=flow, workers=workers, profile=profile,
+            result = dict(build=label, layout=self.layout, routing=routing, flow=flow, workers=workers, profile=profile,
                           workload=workload, direction=direction, streams=streams, idle=idle,
                           repetition=repetition, traced=traced, vision_https_preflight=observed,
                           upload_bytes=up, download_bytes=down, seconds=elapsed,
                           upload_mbps=8e-6 * up / elapsed, download_mbps=8e-6 * down / elapsed,
                           process_user_s=user, process_system_s=system,
-                          thread_cpu_s=per_thread, main_thread_cpu_s=per_thread[tun.pid],
+                          thread_cpu_s=per_thread, main_thread_cpu_s=sum(per_thread[pid] for pid in pids),
+                          owner_thread_cpu_s=[per_thread[pid] for pid in pids],
                           cpu_seconds_per_gib=(user + system) * 1024**3 / (up + down)
                           if workload != "short" else None,
                           host_system_s=host_system, host_softirq_s=host_softirq,
@@ -447,7 +471,7 @@ def interrupted(sig, frame):
     raise KeyboardInterrupt
 
 
-def main():
+def main(lab_type=Lab):
     args = cli()
     if sys.platform != "linux" or os.geteuid() != 0:
         raise RuntimeError("run on Linux as root with TUN and netns available")
@@ -471,7 +495,7 @@ def main():
     (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     signal.signal(signal.SIGTERM, interrupted)
     with ExitStack() as stack:
-        lab = Lab(stack, args, args.output)
+        lab = lab_type(stack, args, args.output)
         dimensions = itertools.product(args.routing, args.flow, args.workers, args.profile,
                                        args.workload, args.direction, args.streams, args.idle)
         for routing, flow, workers, profile, workload, direction, streams, idle in dimensions:
