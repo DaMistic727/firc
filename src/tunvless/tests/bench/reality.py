@@ -525,6 +525,7 @@ def cli(lab_type=Lab):
     p.add_argument("--requests", type=positive, default=200, help="requests in short-connection test")
     p.add_argument("--latency-samples", type=int, default=100, help="HTTPS samples after bulk, 0 disables")
     p.add_argument("--timeout", type=positive, default=300)
+    p.add_argument("--keep-going", action="store_true", help="retain failed cases and run remaining trials")
     p.add_argument("--syscalls", action="store_true", help="repeat each trial separately under strace")
     args = p.parse_args()
     args.builds = {}
@@ -574,6 +575,7 @@ def main(lab_type=Lab):
                             for label, binary in args.builds.items()})
     (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     signal.signal(signal.SIGTERM, interrupted)
+    failures = 0
     with ExitStack() as stack:
         lab = lab_type(stack, args, args.output)
         dimensions = itertools.product(args.routing, args.flow, args.workers, args.profile,
@@ -588,8 +590,22 @@ def main(lab_type=Lab):
                 for label, binary in builds:
                     modes = (False, True) if args.syscalls else (False,)
                     for traced in modes:
-                        lab.trial(label, binary, routing, flow, workers, profile, workload,
-                                  direction, streams, repetition, traced, idle)
+                        try:
+                            lab.trial(label, binary, routing, flow, workers, profile, workload,
+                                      direction, streams, repetition, traced, idle)
+                        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                            failure = dict(build=label, layout=lab.layout, routing=routing, flow=flow,
+                                           workers=workers, profile=profile, workload=workload,
+                                           direction=direction, streams=streams, repetition=repetition,
+                                           traced=traced, idle=idle, error=str(error))
+                            with (args.output / "failures.jsonl").open("a") as file:
+                                file.write(json.dumps(failure) + "\n")
+                            if not args.keep_going:
+                                raise
+                            print(json.dumps(failure), file=sys.stderr, flush=True)
+                            failures += 1
+    if failures:
+        raise RuntimeError(f"{failures} trial(s) failed; see {args.output / 'failures.jsonl'}")
 
 
 if __name__ == "__main__":

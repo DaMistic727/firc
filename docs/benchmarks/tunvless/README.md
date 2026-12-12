@@ -60,6 +60,8 @@ python3 -m unittest discover -s src/tunvless/tests/bench -v
 
 - `metadata.json` records kernel, CPU, binary SHA-256, tools, arguments and
   profiles. `results.jsonl` contains one row per completed repetition.
+  Failures are listed separately in `failures.jsonl`. Use `--keep-going`
+  to continue the matrix and still return a failing exit status.
   A separate HTTPS preflight checks Vision's TX and RX Direct transitions,
   and checks that kernelTcp passed the NAT redirect. The timed daemon runs
   with tracing disabled.
