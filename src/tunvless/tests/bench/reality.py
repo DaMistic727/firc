@@ -26,6 +26,8 @@ MASK = "mask.firc.test"
 SID = "0123456789abcdef"
 PORT = 18443
 REDIR = 3600
+IPERF_PORT = 5201
+IPERF_DOWNLOAD_PORT = 5202
 BENCH = Path(__file__).resolve().parent
 ORIGIN = BENCH.parent / "vision-origin.py"
 HZ = os.sysconf("SC_CLK_TCK")
@@ -218,9 +220,15 @@ class Lab:
                    "-tls1_3", "-alpn", "h2,http/1.1", "-www", "-quiet")
         background(stack, self.server, folder / "origin.log", sys.executable, ORIGIN,
                    TARGET, "8443", self.cert, self.key, "0", "1.3", "--parallel")
-        background(stack, self.server, folder / "iperf-server.log", "iperf3", "-s", "-B", TARGET)
-        for port in (f"{SERVER}:8443", f"{TARGET}:8443", f"{TARGET}:5201"):
-            self.listen(self.server, port)
+        iperf_ports = [IPERF_PORT]
+        if args.iperf_duplex == "split" and "iperf" in args.workload and "duplex" in args.direction:
+            iperf_ports.append(IPERF_DOWNLOAD_PORT)
+        self.target_ports = ", ".join(map(str, (*iperf_ports, 8443)))
+        for port in iperf_ports:
+            background(stack, self.server, folder / f"iperf-server-{port}.log", "iperf3", "-s", "-B", TARGET,
+                       "-p", str(port))
+        for address in (f"{SERVER}:8443", f"{TARGET}:8443", *(f"{TARGET}:{port}" for port in iperf_ports)):
+            self.listen(self.server, address)
 
     def listen(self, ns, address):
         wait_for(lambda: address in in_ns(ns, "ss", "-ltn"), f"{address} to listen")
@@ -239,7 +247,7 @@ class Lab:
                                                                  "privateKey": self.private,
                                                                  "shortIds": [SID]}}}],
             "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
-                {"action": "allow", "network": "tcp", "ip": [TARGET], "port": "5201,8443"},
+                {"action": "allow", "network": "tcp", "ip": [TARGET], "port": self.target_ports.replace(" ", "")},
                 {"action": "block", "delay": 0},
             ]}}],
         }
@@ -255,7 +263,7 @@ class Lab:
 table ip bench {{
     chain out {{
         type nat hook output priority -100; policy accept;
-        ip daddr {TARGET} tcp dport {{ 5201, 8443 }} counter redirect to :{REDIR}
+        ip daddr {TARGET} tcp dport {{ {self.target_ports} }} counter redirect to :{REDIR}
     }}
 }}""")
         else:
@@ -356,25 +364,40 @@ table ip bench {{
             samples = list(pool.map(lambda _: self.https(1, "download")[2], range(count)))
         return samples
 
-    def iperf(self, direction, streams, seconds, folder, warm):
+    def iperf(self, direction, streams, seconds, folder, warm, port=IPERF_PORT, suffix=""):
         options = {"download": ["-R"], "upload": [], "duplex": ["--bidir"]}[direction]
-        proc = subprocess.run(["ip", "netns", "exec", self.client, "iperf3", "-J",
-                               "-c", TARGET, "-P", str(streams), "-t", str(seconds), *options],
-                              text=True, capture_output=True, timeout=self.args.timeout + seconds)
-        path = folder / ("warm-iperf.json" if warm else "iperf.json")
+        cmd = ["ip", "netns", "exec", self.client, "iperf3", "-J", "-c", TARGET,
+               "-p", str(port), "-P", str(streams), "-t", str(seconds), *options]
+        name = f"{'warm-' if warm else ''}iperf{suffix}"
+        path = folder / f"{name}.json"
+        log = folder / f"{name}.log"
+        try:
+            proc = subprocess.run(cmd, text=True, capture_output=True, timeout=self.args.timeout + seconds)
+        except subprocess.TimeoutExpired as error:
+            # TimeoutExpired carries bytes even with text=True.
+            path.write_bytes(error.stdout or b"")
+            log.write_bytes(error.stderr or b"")
+            raise RuntimeError(f"iperf3 timed out after {error.timeout}s, see {path}") from error
         path.write_text(proc.stdout)
         if proc.stderr:
-            (folder / "iperf.log").write_text(proc.stderr)
+            log.write_text(proc.stderr)
         try:
             result = checked_iperf(json.loads(proc.stdout), direction)
             proc.check_returncode()
         except (ValueError, KeyError, subprocess.CalledProcessError) as error:
-            raise RuntimeError(f"iperf3 failed, see {path}: {error}") from error
+            raise RuntimeError(f"iperf3 failed (exit {proc.returncode}), see {path}: {error}") from error
         return result
 
     def workload(self, workload, direction, streams, folder, warm=False):
         if workload == "iperf":
             duration = self.args.warmup if warm else self.args.duration
+            if direction == "duplex" and self.args.iperf_duplex == "split":
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    upload = pool.submit(self.iperf, "upload", streams, duration, folder, warm,
+                                         IPERF_PORT, "-upload")
+                    download = pool.submit(self.iperf, "download", streams, duration, folder, warm,
+                                           IPERF_DOWNLOAD_PORT, "-download")
+                    return upload.result()[0], download.result()[1], None
             up, down = self.iperf(direction, streams, duration, folder, warm)
             return up, down, None
         if workload == "short":
@@ -454,7 +477,8 @@ table ip bench {{
             if routing == "kernel":
                 expected = len(samples) if workload == "short" else streams * (2 if direction == "duplex" else 1)
                 if workload == "iperf":
-                    expected += 1  # iperf3 opens a control connection in addition to the test streams.
+                    # iperf3 opens one control connection per client.
+                    expected += 2 if direction == "duplex" and self.args.iperf_duplex == "split" else 1
                 self.check_redirects(redirect_chains, expected, workers)
             if samples is None and self.args.latency_samples:
                 samples = self.short_requests(self.args.latency_samples, 1)
@@ -465,6 +489,8 @@ table ip bench {{
                           for tid, ticks in after["thread_ticks"].items()}
             result = dict(build=label, layout=self.layout, routing=routing, flow=flow, workers=workers, profile=profile,
                           workload=workload, direction=direction, streams=streams, idle=idle,
+                          iperf_duplex=self.args.iperf_duplex if workload == "iperf" and direction == "duplex"
+                          else None,
                           repetition=repetition, traced=traced, vision_https_preflight=observed,
                           requests_per_s=len(samples) / elapsed if workload == "short" else None,
                           cpu_ms_per_request=(user + system) * 1000 / len(samples)
@@ -523,6 +549,8 @@ def cli(lab_type=Lab):
     p.add_argument("--workers", nargs="+", type=int, choices=range(1, 5), default=[1])
     p.add_argument("--cpus", help="optional tunvless CPU affinity, e.g. 2-5")
     p.add_argument("--duration", type=positive, default=15, help="iperf3 duration in seconds")
+    p.add_argument("--iperf-duplex", choices=("native", "split"), default="native",
+                   help="native --bidir, or simultaneous -R and upload tests on separate ports")
     p.add_argument("--warmup", type=positive, default=3, help="separate iperf3 warmup in seconds")
     p.add_argument("--mib", type=positive, default=16, help="MiB per HTTPS transfer")
     p.add_argument("--repeat", type=positive, default=3)
