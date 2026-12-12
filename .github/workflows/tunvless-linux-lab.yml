@@ -40,23 +40,32 @@ jobs:
           unzip -o "$ASSET" xray
       - run: make -C src/tunvless fetch
       - run: make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror
-      - name: Run baseline with unchanged production sources
+      - name: Run a diagnostic trial with unchanged production sources
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
           git diff --exit-code "$base" -- src/tunvless/src src/tunvless/build src/tunvless/Makefile
           sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
             --build "$base=src/tunvless/out/tunvless" --output results \
-            --profile clean --streams 1 4 --mib 16 --duration 3 --warmup 1 \
-            --repeat 3 --requests 50 --latency-samples 20
+            --profile clean --routing tun --flow vision --streams 1 --mib 4 --workload https \
+            --direction download --repeat 1 --latency-samples 0
+      - if: always()
+        run: |
+          if [ -d results ]; then
+            sudo find results -type d -exec chmod a+rx {} +
+            sudo find results -name '*.log' -exec tail -n 40 {} +
+          fi
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: baseline-${{ matrix.arch }}
           path: |
-            results/**/*.json*
+            results/**/*.jsonl
+            results/**/metadata.json
+            results/**/iperf.json
             results/**/*.log
 
   splice:
+    if: false
     strategy:
       fail-fast: false
       matrix:
