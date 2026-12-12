@@ -1,7 +1,7 @@
 name: tunvless Linux lab
 on:
   push:
-    branches: [perf/tunvless-linux-final]
+    branches: [perf/tunvless-linux-matrix]
   workflow_dispatch:
 permissions:
   contents: read
@@ -46,29 +46,30 @@ jobs:
           git diff --exit-code 424461c1606d60e802f41e719d76be9e5d1bff8c -- src/tunvless/src src/tunvless/build src/tunvless/Makefile
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           mkdir results
-      - name: Verify idle detection, tracing, netem and short-flow metrics
+      - name: Measure HTTPS across both routing and REALITY modes
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
-          bench=src/tunvless/tests/bench
-          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 4 --latency-samples 10 \
-                  --profile clean --routing kernel --flow vision --streams 1 --repeat 1)
-          sudo python3 "$bench/reality.py" "${common[@]}" --output results/idle-syscalls \
-            --workload https --direction download --syscalls --idle 16
-          sudo python3 "$bench/reality.py" "${common[@]}" --output results/short \
-            --workload short --direction download --requests 100
-          sudo python3 "$bench/reality.py" "${common[@]}" --output results/iperf \
-            --workload iperf --profile loss --direction duplex --warmup 1 --duration 5
-      - name: Capture 1–4 relay owners with a matching upstream control
+          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
+            --build "$base=src/tunvless/out/tunvless" --output results/https \
+            --profile clean --streams 1 4 8 16 --workload https --repeat 3 \
+            --timeout 30 --mib 16 --latency-samples 5 --keep-going
+      - name: Exercise all iperf transport and stream combinations
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           base=424461c1606d60e802f41e719d76be9e5d1bff8c
-          bench=src/tunvless/tests/bench
-          common=(--xray ./xray --build "$base=src/tunvless/out/tunvless" --mib 4 --latency-samples 0 \
-                  --profile clean --routing kernel --flow vision --streams 4 --workers 1 2 3 4 \
-                  --workload https --direction duplex --repeat 3 --mib 32 --timeout 90)
-          sudo python3 "$bench/reality.py" "${common[@]}" --output results/tun-workers
-          sudo python3 "$bench/kernel-workers.py" "${common[@]}" --output results/tcp-workers
+          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
+            --build "$base=src/tunvless/out/tunvless" --output results/iperf \
+            --profile clean --streams 1 4 8 16 --workload iperf --repeat 1 \
+            --timeout 12 --mib 1 --latency-samples 0 --duration 1 --warmup 1 --keep-going
+      - name: Check WAN, loss and slow profiles
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          base=424461c1606d60e802f41e719d76be9e5d1bff8c
+          sudo python3 src/tunvless/tests/bench/reality.py --xray ./xray \
+            --build "$base=src/tunvless/out/tunvless" --output results/netem \
+            --profile wan loss slow --routing kernel --flow vision --streams 1 4 --workload https \
+            --direction duplex --repeat 1 --timeout 30 --mib 2 --latency-samples 5 --keep-going
       - if: always()
         run: |
           if [ -d results ]; then
