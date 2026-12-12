@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from statistics import median
 
-DIMENSIONS = ("layout", "routing", "flow", "workers", "profile", "workload", "direction", "streams", "idle")
+DIMENSIONS = ("layout", "routing", "flow", "workers", "profile", "workload", "direction", "streams", "idle", "iperf_duplex")
 METRICS = ("download_mbps", "upload_mbps", "cpu_seconds_per_gib", "requests_per_s",
            "cpu_ms_per_request", "peak_rss_kib",
            "process_system_s", "host_system_s", "host_softirq_s", "client_tcp_retransmits",
@@ -16,8 +16,12 @@ METRICS = ("download_mbps", "upload_mbps", "cpu_seconds_per_gib", "requests_per_
 def groups(rows):
     result = defaultdict(list)
     for row in rows:
-        key = tuple(row.get(field, "single" if field == "layout" else 0) for field in DIMENSIONS)
-        result[(*key, row["build"], row["traced"])].append(row)
+        key = tuple(row.get(field, "single" if field == "layout" else 0)
+                    for field in DIMENSIONS[:-1])
+        mode = ""
+        if row.get("workload") == "iperf" and row.get("direction") == "duplex":
+            mode = row.get("iperf_duplex", "native")
+        result[(*key, mode, row["build"], row["traced"])].append(row)
     return result
 
 
