@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Compare tunvless builds against a local Xray REALITY node on Linux."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import hashlib
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+SERVER = "10.93.0.1"
+CLIENT = "10.93.0.2"
+TARGET = "203.0.113.9"
+MASK = "mask.firc.test"
+SID = "0123456789abcdef"
+PORT = 18443
+REDIR = 3600
+ORIGIN = Path(__file__).resolve().parents[1] / "vision-origin.py"
+HZ = os.sysconf("SC_CLK_TCK")
+PROFILES = {
+    # RTT ms, loss per direction %, bandwidth per direction Mbit/s.
+    "clean": (0, 0, 0),
+    "wan": (40, 0, 1000),
+    "loss": (40, 0.1, 200),
+    "slow": (100, 0.5, 40),
+}
+
+
+def run(*argv, **kwargs):
+    return subprocess.run(argv, check=True, text=True, stdout=subprocess.PIPE,
+                          timeout=kwargs.pop("timeout", 30), **kwargs).stdout
+
+
+def in_ns(ns, *argv, **kwargs):
+    return run("ip", "netns", "exec", ns, *argv, **kwargs)
+
+
+def wait_for(predicate, description, timeout=15):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.1)
+    raise RuntimeError(f"timed out waiting for {description}")
+
+
+def stop(proc, sig=signal.SIGTERM):
+    if proc.poll() is None:
+        proc.send_signal(sig)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def background(stack, ns, log, *argv, env=None):
+    with log.open("wb") as file:
+        proc = subprocess.Popen(["ip", "netns", "exec", ns, *argv],
+                                stdin=subprocess.DEVNULL, stdout=file, stderr=file, env=env)
+    stack.callback(stop, proc)
+    return proc
+
+
+def setup_network(stack):
+    ident = uuid.uuid4().hex[:8]
+    client, server = "bvc-" + ident, "bvs-" + ident
+    for ns in (client, server):
+        run("ip", "netns", "add", ns)
+        stack.callback(run, "ip", "netns", "delete", ns)
+        run("ip", "-n", ns, "link", "set", "lo", "up")
+    run("ip", "link", "add", "bc0", "netns", client,
+        "type", "veth", "peer", "name", "bs0", "netns", server)
+    for ns, dev, address in ((client, "bc0", CLIENT), (server, "bs0", SERVER)):
+        run("ip", "-n", ns, "addr", "add", address + "/24", "dev", dev)
+        run("ip", "-n", ns, "link", "set", dev, "up")
+    run("ip", "-n", server, "addr", "add", TARGET + "/32", "dev", "lo")
+    return client, server
+
+
+def shape(ns, dev, profile):
+    rtt, loss, rate = PROFILES[profile]
+    args = ["tc", "qdisc", "replace", "dev", dev, "root", "netem", "limit", "25000"]
+    if rtt:
+        args += ["delay", f"{rtt / 2:g}ms"]
+    if loss:
+        args += ["loss", f"{loss:g}%"]
+    if rate:
+        args += ["rate", f"{rate}mbit"]
+    in_ns(ns, *args)
+
+
+def namespace_stats(ns, dev):
+    rows = [row.split()[1:] for row in in_ns(ns, "cat", "/proc/net/snmp").splitlines()
+            if row.startswith("Tcp:")]
+    counters = dict(zip(rows[0], map(int, rows[1])))
+    result = {"tcp_retransmits": counters["RetransSegs"],
+              "qdisc": json.loads(in_ns(ns, "tc", "-s", "-j", "qdisc", "show", "dev", dev))}
+    return result
+
+
+def snapshot(pid):
+    proc = Path(f"/proc/{pid}")
+    stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    rss = {}
+    for line in (proc / "status").read_text().splitlines():
+        key, value = line.split(":", 1)
+        if key in ("VmRSS", "VmHWM", "Threads"):
+            rss[key] = int(value.split()[0])
+    host_cpu = Path("/proc/stat").read_text().splitlines()[0].split()
+    return dict(user_ticks=int(stat[11]), system_ticks=int(stat[12]),
+                host_system_ticks=int(host_cpu[3]), host_softirq_ticks=int(host_cpu[7]),
+                rss_kib=rss["VmRSS"], peak_rss_kib=rss["VmHWM"],
+                threads=rss["Threads"], fds=len(list((proc / "fd").iterdir())))
+
+
+def latency(samples):
+    ordered = sorted(samples)
+    return {f"p{p}_ms": ordered[math.ceil(p * len(ordered) / 100) - 1] * 1000
+            for p in (50, 95, 99)}
+
+
+def checked_iperf(result, direction):
+    if "error" in result:
+        raise ValueError(result["error"])
+    end = result["end"]
+    if direction == "duplex":
+        upload = end["sum_received"]["bytes"]
+        download = end["sum_received_bidir_reverse"]["bytes"]
+    elif direction == "upload":
+        upload, download = end["sum_received"]["bytes"], 0
+    else:
+        upload, download = 0, end["sum_received"]["bytes"]
+    if (direction != "download" and upload <= 0) or (direction != "upload" and download <= 0):
+        raise ValueError("iperf3 reported an empty receive direction")
+    return upload, download
+
+
+class Lab:
+    def __init__(self, stack, args, folder):
+        self.args, self.folder = args, folder
+        self.client, self.server = setup_network(stack)
+        self.cert, self.key = folder / "test.pem", folder / "test.key"
+        run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-days", "2", "-keyout", self.key, "-out", self.cert, "-subj", f"/CN={MASK}",
+            "-addext", f"subjectAltName=DNS:{MASK}", stderr=subprocess.DEVNULL)
+        keys = run(args.xray, "x25519")
+        self.private = re.search(r"^PrivateKey:\s+(\S+)", keys, re.M)[1]
+        self.public = re.search(r"^(?:PublicKey|Password(?: \(PublicKey\))?):\s+(\S+)", keys, re.M)[1]
+        self.uuid = str(uuid.uuid4())
+        self.body = folder / "upload.bin"
+        with self.body.open("wb") as file:
+            file.truncate(args.mib * 1024**2)
+        with self.body.open("rb") as file:
+            self.digest = hashlib.file_digest(file, "sha256").hexdigest()
+        background(stack, self.server, folder / "cover.log", "openssl", "s_server", "-accept",
+                   f"{SERVER}:8443", "-cert", self.cert, "-key", self.key,
+                   "-tls1_3", "-alpn", "h2,http/1.1", "-www", "-quiet")
+        background(stack, self.server, folder / "origin.log", sys.executable, ORIGIN,
+                   TARGET, "8443", self.cert, self.key, "0")
+        background(stack, self.server, folder / "iperf-server.log", "iperf3", "-s", "-B", TARGET)
+        for port in (f"{SERVER}:8443", f"{TARGET}:8443", f"{TARGET}:5201"):
+            self.listen(self.server, port)
+
+    def listen(self, ns, address):
+        wait_for(lambda: address in in_ns(ns, "ss", "-ltn"), f"{address} to listen")
+
+    def start_server(self, stack, flow):
+        user = {"id": self.uuid}
+        if flow == "vision":
+            user["flow"] = "xtls-rprx-vision"
+        config = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"listen": SERVER, "port": PORT, "protocol": "vless",
+                          "settings": {"clients": [user], "decryption": "none"},
+                          "streamSettings": {"network": "tcp", "security": "reality",
+                                             "realitySettings": {"dest": SERVER + ":8443", "xver": 0,
+                                                                 "serverNames": [MASK],
+                                                                 "privateKey": self.private,
+                                                                 "shortIds": [SID]}}}],
+            "outbounds": [{"protocol": "freedom"}],
+        }
+        cfg = self.folder / "xray.json"
+        cfg.write_text(json.dumps(config))
+        background(stack, self.server, self.folder / f"xray-{flow}.log",
+                   self.args.xray, "run", "-c", cfg)
+        self.listen(self.server, f"{SERVER}:{PORT}")
+
+    def redirect(self, enabled):
+        if enabled:
+            in_ns(self.client, "nft", "-f", "-", input=f"""
+table ip bench {{
+    chain out {{
+        type nat hook output priority -100; policy accept;
+        ip daddr {TARGET} tcp dport {{ 5201, 8443 }} counter redirect to :{REDIR}
+    }}
+}}""")
+        else:
+            in_ns(self.client, "nft", "delete", "table", "ip", "bench")
+
+    def redirected(self):
+        rules = json.loads(in_ns(self.client, "nft", "-j", "list", "table", "ip", "bench"))
+        return sum(expr["counter"]["packets"] for item in rules["nftables"]
+                   for expr in item.get("rule", {}).get("expr", []) if "counter" in expr)
+
+    def start_tun(self, stack, binary, routing, flow, workers, log, trace=False):
+        link = (f"vless://{self.uuid}@{SERVER}:{PORT}?type=tcp&security=reality"
+                f"&sni={MASK}&pbk={self.public}&sid={SID}&fp=chrome")
+        if flow == "vision":
+            link += "&flow=xtls-rprx-vision"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("STEER_TUN_")}
+        env["STEER_TUN_THREADS"] = str(workers)
+        if trace:
+            env["STEER_TUN_TRACE"] = "1"
+        cmd = ["taskset", "-c", self.args.cpus] if self.args.cpus else []
+        cmd += [binary, link, "-d", "vl", "-r", TARGET + "/32", "--interval", "3600"]
+        if routing == "kernel":
+            cmd += ["--tcp-port", str(REDIR)]
+        tun = background(stack, self.client, log, *cmd, env=env)
+        wait_for(lambda: "dev vl" in run("ip", "-n", self.client, "route", "show", TARGET + "/32"),
+                 "tunvless route")
+        if routing == "kernel":
+            self.listen(self.client, f"0.0.0.0:{REDIR}")
+            self.redirect(True)
+            stack.callback(self.redirect, False)
+        return tun
+
+    def https(self, size, direction, upload=None, output=None):
+        opts = ["--output", str(output or "/dev/null")]
+        if direction == "upload":
+            opts += ["--upload-file", str(upload)]
+        report = in_ns(self.client, "curl", "--silent", "--show-error", "--fail", "--noproxy", "*",
+                       "--http1.1", "--tlsv1.3", "--cacert", self.cert,
+                       "--resolve", f"{MASK}:8443:{TARGET}", "--max-time", str(self.args.timeout),
+                       "--write-out", "%{size_upload} %{size_download} %{time_total}",
+                       *opts, f"https://{MASK}:8443/?bytes={size}", timeout=self.args.timeout + 5)
+        up, down, seconds = report.split()
+        up, down = int(up), int(down)
+        if direction == "upload":
+            expected = upload.stat().st_size
+            if up != expected or output.read_text() != self.digest:
+                raise RuntimeError("HTTPS upload size or origin digest mismatch")
+            down = 0
+        elif down != size:
+            raise RuntimeError(f"HTTPS downloaded {down} of {size} bytes")
+        return up, down, float(seconds)
+
+    def https_bulk(self, direction, streams, folder):
+        directions = {"download": ["download"], "upload": ["upload"],
+                      "duplex": ["download", "upload"]}[direction]
+        jobs = directions * streams
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            result = list(pool.map(lambda item: self.https(self.body.stat().st_size, item[1],
+                                                           self.body, folder / f"reply-{item[0]}"),
+                                   enumerate(jobs)))
+        return sum(r[0] for r in result), sum(r[1] for r in result)
+
+    def short_requests(self, count, streams):
+        with ThreadPoolExecutor(max_workers=streams) as pool:
+            samples = list(pool.map(lambda _: self.https(1, "download")[2], range(count)))
+        return samples
+
+    def iperf(self, direction, streams, seconds, folder):
+        options = {"download": ["-R"], "upload": [], "duplex": ["--bidir"]}[direction]
+        raw = in_ns(self.client, "iperf3", "-J", "-c", TARGET, "-P", str(streams),
+                    "-t", str(seconds), *options, timeout=self.args.timeout + seconds)
+        (folder / "iperf.json").write_text(raw)
+        return checked_iperf(json.loads(raw), direction)
+
+    def workload(self, workload, direction, streams, folder, warm=False):
+        if workload == "iperf":
+            duration = self.args.warmup if warm else self.args.duration
+            up, down = self.iperf(direction, streams, duration, folder)
+            return up, down, None
+        if workload == "short":
+            samples = self.short_requests(max(streams, self.args.requests if not warm else streams), streams)
+            return 0, len(samples), samples
+        up, down = self.https_bulk(direction, streams, folder)
+        return up, down, None
+
+    def verify_mode(self, binary, routing, flow, workers, folder):
+        with ExitStack() as stack:
+            log = folder / "trace.log"
+            self.start_tun(stack, binary, routing, flow, workers, log, trace=True)
+            self.https_bulk("duplex", 1, folder)
+            trace = log.read_text()
+            observed = {side: f"{side} switched to direct copy" in trace
+                        for side in ("client", "server")}
+            if any(value != (flow == "vision") for value in observed.values()):
+                raise RuntimeError(f"unexpected Vision transitions in {log}: {observed}")
+            if routing == "kernel" and self.redirected() < 2:
+                raise RuntimeError("the HTTPS mode check did not use kernelTcp")
+            return observed
+
+    def trial(self, label, binary, routing, flow, workers, profile, workload, direction, streams,
+              repetition, traced):
+        folder = self.folder / "-".join(map(str, (label, routing, flow, workers, profile, workload,
+                                                  direction, streams, repetition, int(traced))))
+        folder.mkdir()
+        with ExitStack() as stack:
+            self.start_server(stack, flow)
+            for ns, dev in ((self.client, "bc0"), (self.server, "bs0")):
+                shape(ns, dev, profile)
+            # Verify transitions on separate connections with trace logging disabled for timing.
+            observed = self.verify_mode(binary, routing, flow, workers, folder)
+            log = folder / "tun.log"
+            tun = self.start_tun(stack, binary, routing, flow, workers, log)
+            self.workload(workload, direction, streams, folder, warm=True)
+            tracer = None
+            if traced:
+                tracer = subprocess.Popen(["strace", "-f", "-c", "-o", str(folder / "strace.txt"),
+                                           "-p", str(tun.pid)], stderr=subprocess.DEVNULL)
+                stack.callback(stop, tracer, signal.SIGINT)
+                wait_for(lambda: re.search(r"^TracerPid:\s+[1-9]", Path(
+                    f"/proc/{tun.pid}/status").read_text(), re.M), "strace attachment")
+            before = snapshot(tun.pid)
+            net_before = namespace_stats(self.client, "bc0")
+            redirects = self.redirected() if routing == "kernel" else 0
+            started = time.monotonic()
+            up, down, samples = self.workload(workload, direction, streams, folder)
+            elapsed = time.monotonic() - started
+            after = snapshot(tun.pid)
+            net_after = namespace_stats(self.client, "bc0")
+            syscall_count = None
+            if tracer:
+                stop(tracer, signal.SIGINT)
+                report = (folder / "strace.txt").read_text()
+                total = next(line.split() for line in report.splitlines() if line.endswith(" total"))
+                syscall_count = int(total[2])
+            redirects = self.redirected() - redirects if routing == "kernel" else None
+            if redirects == 0:
+                raise RuntimeError("measured workload missed the kernelTcp redirect")
+            if samples is None and self.args.latency_samples:
+                samples = self.short_requests(self.args.latency_samples, 1)
+            user, system, host_system, host_softirq = (
+                (after[key] - before[key]) / HZ
+                for key in ("user_ticks", "system_ticks", "host_system_ticks", "host_softirq_ticks"))
+            result = dict(build=label, routing=routing, flow=flow, workers=workers, profile=profile,
+                          workload=workload, direction=direction, streams=streams,
+                          repetition=repetition, traced=traced, vision_https_preflight=observed,
+                          upload_bytes=up, download_bytes=down, seconds=elapsed,
+                          upload_mbps=8e-6 * up / elapsed, download_mbps=8e-6 * down / elapsed,
+                          process_user_s=user, process_system_s=system,
+                          cpu_seconds_per_gib=(user + system) * 1024**3 / (up + down)
+                          if workload != "short" else None,
+                          host_system_s=host_system, host_softirq_s=host_softirq,
+                          tcp_retransmits=net_after["tcp_retransmits"] - net_before["tcp_retransmits"],
+                          qdisc_before=net_before["qdisc"], qdisc_after=net_after["qdisc"],
+                          rss_before_kib=before["rss_kib"], rss_after_kib=after["rss_kib"],
+                          peak_rss_kib=after["peak_rss_kib"], fds_before=before["fds"],
+                          fds_after=after["fds"], threads=after["threads"], redirects=redirects,
+                          syscall_count=syscall_count, latency=latency(samples) if samples else None,
+                          latency_samples_s=samples, log_dir=folder.name)
+            with (self.folder / "results.jsonl").open("a") as file:
+                file.write(json.dumps(result) + "\n")
+            print(json.dumps({key: result[key] for key in
+                              ("build", "routing", "flow", "workers", "profile", "workload",
+                               "direction", "streams", "repetition", "download_mbps",
+                               "upload_mbps", "cpu_seconds_per_gib", "peak_rss_kib", "traced")}),
+                  flush=True)
+
+
+def positive(value):
+    value = int(value)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return value
+
+
+def cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--build", action="append", required=True, metavar="LABEL=PATH",
+                   help="build label (include commit SHA) and path; repeat to compare builds")
+    p.add_argument("--output", type=Path, required=True, help="new directory for results and logs")
+    p.add_argument("--xray", default="xray", help="Xray path or command")
+    p.add_argument("--routing", nargs="+", choices=("tun", "kernel"), default=["tun", "kernel"])
+    p.add_argument("--flow", nargs="+", choices=("vision", "encrypted"), default=["vision", "encrypted"])
+    p.add_argument("--workload", nargs="+", choices=("https", "iperf", "short"),
+                   default=["https", "iperf", "short"])
+    p.add_argument("--direction", nargs="+", choices=("download", "upload", "duplex"),
+                   default=["download", "upload", "duplex"])
+    p.add_argument("--profile", nargs="+", choices=PROFILES, default=list(PROFILES))
+    p.add_argument("--streams", nargs="+", type=positive, default=[1, 4, 8, 16])
+    p.add_argument("--workers", nargs="+", type=int, choices=range(1, 5), default=[1])
+    p.add_argument("--cpus", help="optional tunvless CPU affinity, e.g. 2-5")
+    p.add_argument("--duration", type=positive, default=15, help="iperf3 duration in seconds")
+    p.add_argument("--warmup", type=positive, default=3, help="separate iperf3 warmup in seconds")
+    p.add_argument("--mib", type=positive, default=128, help="MiB per HTTPS transfer")
+    p.add_argument("--repeat", type=positive, default=3)
+    p.add_argument("--requests", type=positive, default=200, help="requests in short-connection test")
+    p.add_argument("--latency-samples", type=int, default=100, help="HTTPS samples after bulk, 0 disables")
+    p.add_argument("--timeout", type=positive, default=300)
+    p.add_argument("--syscalls", action="store_true", help="repeat each trial separately under strace")
+    args = p.parse_args()
+    args.builds = {}
+    for spec in args.build:
+        label, sep, path = spec.partition("=")
+        if not sep or not re.fullmatch(r"[a-zA-Z0-9_.-]+", label) or label in args.builds:
+            p.error(f"invalid or duplicate build label: {spec}")
+        binary = Path(path).resolve()
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            p.error(f"missing executable build: {binary}")
+        args.builds[label] = binary
+    if args.latency_samples < 0:
+        p.error("--latency-samples cannot be negative")
+    return args
+
+
+def interrupted(sig, frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    args = cli()
+    if sys.platform != "linux" or os.geteuid() != 0:
+        raise RuntimeError("run on Linux as root with TUN and netns available")
+    tools = ["ip", "ss", "tc", "nft", "curl", "iperf3", "openssl", args.xray]
+    tools += ["strace"] if args.syscalls else []
+    tools += ["taskset"] if args.cpus else []
+    for tool in tools:
+        if not shutil.which(tool):
+            raise RuntimeError(f"missing executable: {tool}")
+    args.xray = str(Path(shutil.which(args.xray)).resolve())
+    args.output = args.output.resolve()
+    args.output.mkdir(mode=0o700)
+    metadata = dict(kernel=platform.uname()._asdict(), cpuinfo=Path("/proc/cpuinfo").read_text(),
+                    tools={tool: run(tool, flag, stderr=subprocess.STDOUT).splitlines()[0]
+                           for tool, flag in ((args.xray, "version"), ("iperf3", "--version"),
+                                              ("curl", "--version"), ("tc", "-V"))},
+                    hz=HZ, argv=sys.argv[1:], profiles=PROFILES,
+                    builds={label: {"path": str(binary),
+                                    "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+                            for label, binary in args.builds.items()})
+    (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    signal.signal(signal.SIGTERM, interrupted)
+    with ExitStack() as stack:
+        lab = Lab(stack, args, args.output)
+        dimensions = itertools.product(args.routing, args.flow, args.workers, args.profile,
+                                       args.workload, args.direction, args.streams)
+        for routing, flow, workers, profile, workload, direction, streams in dimensions:
+            if workload == "short" and direction != "download":
+                continue
+            for repetition in range(1, args.repeat + 1):
+                builds = list(args.builds.items())
+                if repetition % 2 == 0:
+                    builds.reverse()
+                for label, binary in builds:
+                    modes = (False, True) if args.syscalls else (False,)
+                    for traced in modes:
+                        lab.trial(label, binary, routing, flow, workers, profile, workload,
+                                  direction, streams, repetition, traced)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyboardInterrupt) as error:
+        sys.exit(f"reality benchmark failed: {error}")
