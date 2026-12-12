@@ -192,10 +192,13 @@ class Lab:
         self.public = re.search(r"^(?:PublicKey|Password(?: \(PublicKey\))?):\s+(\S+)", keys, re.M)[1]
         self.uuid = str(uuid.uuid4())
         self.body = folder / "upload.bin"
-        with self.body.open("wb") as file:
-            file.truncate(args.mib * 1024**2)
-        with self.body.open("rb") as file:
-            self.digest = hashlib.file_digest(file, "sha256").hexdigest()
+        self.check_body = folder / "check-upload.bin"
+        self.digests = {}
+        for path, size in ((self.body, args.mib * 1024**2), (self.check_body, 1024**2)):
+            with path.open("wb") as file:
+                file.truncate(size)
+            with path.open("rb") as file:
+                self.digests[path] = hashlib.file_digest(file, "sha256").hexdigest()
         background(stack, self.server, folder / "cover.log", "openssl", "s_server", "-accept",
                    f"{SERVER}:8443", "-cert", self.cert, "-key", self.key,
                    "-tls1_3", "-alpn", "h2,http/1.1", "-www", "-quiet")
@@ -315,20 +318,21 @@ table ip bench {{
         up, down = int(up), int(down)
         if direction == "upload":
             expected = upload.stat().st_size
-            if up != expected or output.read_text() != self.digest:
+            if up != expected or output.read_text() != self.digests[upload]:
                 raise RuntimeError("HTTPS upload size or origin digest mismatch")
             down = 0
         elif down != size:
             raise RuntimeError(f"HTTPS downloaded {down} of {size} bytes")
         return up, down, float(seconds)
 
-    def https_bulk(self, direction, streams, folder):
+    def https_bulk(self, direction, streams, folder, body=None):
+        body = body or self.body
+        size = body.stat().st_size
         directions = {"download": ["download"], "upload": ["upload"],
                       "duplex": ["download", "upload"]}[direction]
         jobs = directions * streams
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-            result = list(pool.map(lambda item: self.https(self.body.stat().st_size, item[1],
-                                                           self.body, folder / f"reply-{item[0]}"
+            result = list(pool.map(lambda item: self.https(size, item[1], body, folder / f"reply-{item[0]}"
                                                            if item[1] == "upload" else None),
                                    enumerate(jobs)))
         return sum(r[0] for r in result), sum(r[1] for r in result)
@@ -373,7 +377,7 @@ table ip bench {{
         with ExitStack() as stack:
             log = folder / "trace.log"
             self.start_tun(stack, binary, routing, flow, workers, log, trace=True)
-            self.https_bulk("duplex", workers if self.layout != "single" else 1, folder)
+            self.https_bulk("duplex", workers if self.layout != "single" else 1, folder, self.check_body)
             trace = log.read_text()
             observed = {side: f"{side} switched to direct copy" in trace
                         for side in ("client", "server")}
