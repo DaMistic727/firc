@@ -97,9 +97,21 @@ def run(args, mode, repetition):
                               expected(up, outgoing) if args.verify else None))
         fds = tuple(sock.fileno() for sock in relay)
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
-        proc = subprocess.Popen([args.relay, mode, str(args.pipe_size), *map(str, fds)], pass_fds=fds)
+        proc = stack.enter_context(subprocess.Popen(
+            [args.relay, mode, str(args.pipe_size), *map(str, fds)], pass_fds=fds,
+            stdout=subprocess.PIPE, text=True))
+        def terminate():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        stack.callback(terminate)
         for sock in relay:
             sock.close()
+        with selectors.DefaultSelector() as startup:
+            startup.register(proc.stdout, selectors.EVENT_READ)
+            if not startup.select(10) or proc.stdout.readline().strip() != "ready":
+                raise RuntimeError("relay failed to register its sockets")
+        driver_start = time.process_time()
         start = time.monotonic()
         observed_fds = 0
         try:
@@ -109,8 +121,8 @@ def run(args, mode, repetition):
                 endpoint.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                                          struct.pack("ii", 1, 0))
                 endpoint.sock.close()
-                if proc.wait(timeout=5) == 0:
-                    raise RuntimeError("relay accepted TCP RST as a clean FIN")
+                if proc.wait(timeout=5) != 3:
+                    raise RuntimeError("relay did not report ECONNRESET")
                 return dict(mode=mode, repetition=repetition, reset=True)
             until = start + args.timeout
             read_at = start + args.stall_ms / 1000
@@ -141,23 +153,29 @@ def run(args, mode, repetition):
                         sel.unregister(key.fileobj)
                 active = [endpoint for endpoint in active if not (endpoint.eof and endpoint.finish)]
             elapsed = time.monotonic() - start
+            driver_cpu = time.process_time() - driver_start
             if proc.wait(timeout=5):
                 raise RuntimeError("relay process failed")
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+            terminate()
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         if args.verify and any(endpoint.digest.digest() != digest for endpoint, digest in endpoints):
             raise RuntimeError("payload digest mismatch")
         user, system = after.ru_utime - before.ru_utime, after.ru_stime - before.ru_stime
         nbytes = sum(endpoint.received for endpoint, _ in endpoints)
+        counters = json.loads(proc.stdout.readline())
+        expected_spliced = nbytes if mode == "splice" else 0
+        if counters["spliced_bytes"] != expected_spliced or counters["copied_bytes"] != nbytes - expected_spliced:
+            raise RuntimeError(f"mismatched relay path or byte counts: {counters}")
+        if args.stall_ms and args.sockbuf and not counters["dest_eagain"]:
+            raise RuntimeError(f"test did not exercise destination backpressure: {counters}")
         return dict(mode=mode, repetition=repetition, flows=args.flows, duplex=args.duplex,
                     stalled_ms=args.stall_ms, pipe_size=args.pipe_size, verified=args.verify,
                     bytes=nbytes, seconds=elapsed, mbps=nbytes * 8e-6 / elapsed,
                     relay_user_s=user, relay_system_s=system,
                     relay_cpu_s_per_gib=(user + system) * 1024**3 / nbytes,
-                    relay_fds_sample_max=observed_fds, machine=platform.machine(),
+                    relay_fds_sample_max=observed_fds, driver_cpu_s=driver_cpu, counters=counters,
+                    machine=platform.machine(),
                     kernel=platform.release())
 
 

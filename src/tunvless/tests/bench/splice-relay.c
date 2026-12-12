@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,6 +22,7 @@ struct leg {
     int pipe[2];
     unsigned char *buf;
     size_t off, count;
+    int capacity;
     bool eof, copying;
 };
 
@@ -31,36 +33,60 @@ struct flow {
 };
 
 static int pipe_size;
+static struct {
+    uint64_t spliced, copied, fallbacks, source_waits, dest_waits, partial_writes, pipes;
+    size_t capacity, peak_capacity;
+    int min_capacity, max_capacity;
+} stats;
+
+static void pipe_release(struct leg *leg) {
+    close(leg->pipe[0]);
+    close(leg->pipe[1]);
+    leg->pipe[0] = leg->pipe[1] = -1;
+    stats.capacity -= (size_t)leg->capacity;
+}
+
+static int pipe_open(struct leg *leg) {
+    if (pipe2(leg->pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
+        stats.fallbacks++;
+        leg->copying = true;
+        return 0;
+    }
+    if (pipe_size && fcntl(leg->pipe[0], F_SETPIPE_SZ, pipe_size) < 0) return -1;
+    int capacity = fcntl(leg->pipe[0], F_GETPIPE_SZ);
+    if (capacity < 0) return -1;
+    leg->capacity = capacity;
+    stats.pipes++;
+    stats.capacity += (size_t)capacity;
+    if (stats.capacity > stats.peak_capacity) stats.peak_capacity = stats.capacity;
+    if (!stats.min_capacity || capacity < stats.min_capacity) stats.min_capacity = capacity;
+    if (capacity > stats.max_capacity) stats.max_capacity = capacity;
+    return 0;
+}
 
 /* Fall back only if the source splice is unsupported and the pipe is empty.
  * A subsequent error with bytes in the pipe must never cause a socket reread. */
-static ssize_t pull(struct leg *leg, int fd) {
-    if (!leg->copying && leg->pipe[0] < 0) {
-        if (pipe2(leg->pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
-            leg->copying = true;
-        } else if (pipe_size && fcntl(leg->pipe[0], F_SETPIPE_SZ, pipe_size) < 0) {
-            return -1;
-        }
-    }
+static ssize_t pull(struct leg *leg, int fd, size_t cap) {
+    if (!leg->copying && leg->pipe[0] < 0 && pipe_open(leg) < 0) return -1;
     if (!leg->copying) {
-        ssize_t got = splice(fd, NULL, leg->pipe[1], NULL, BUDGET, SPLICE_F_NONBLOCK);
+        ssize_t got = splice(fd, NULL, leg->pipe[1], NULL, cap, SPLICE_F_NONBLOCK);
         if (got >= 0 || (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP)) return got;
-        close(leg->pipe[0]);
-        close(leg->pipe[1]);
-        leg->pipe[0] = leg->pipe[1] = -1;
+        pipe_release(leg);
+        stats.fallbacks++;
         leg->copying = true;
     }
     if (!leg->buf) {
         leg->buf = malloc(BLOCK);
         if (!leg->buf) return -1;
     }
-    return recv(fd, leg->buf, BLOCK, MSG_DONTWAIT);
+    return recv(fd, leg->buf, cap < BLOCK ? cap : BLOCK, MSG_DONTWAIT);
 }
 
-static ssize_t push(const struct leg *leg, int fd) {
+static ssize_t push(const struct leg *leg, int fd, size_t cap) {
+    size_t n = leg->count < cap ? leg->count : cap;
     if (!leg->copying)
-        return splice(leg->pipe[0], NULL, fd, NULL, leg->count, SPLICE_F_NONBLOCK);
-    return send(fd, leg->buf + leg->off, leg->count, MSG_DONTWAIT | MSG_NOSIGNAL);
+        return splice(leg->pipe[0], NULL, fd, NULL, n, SPLICE_F_NONBLOCK);
+    return send(fd, leg->buf + leg->off, n, MSG_DONTWAIT | MSG_NOSIGNAL);
 }
 
 static int pump(struct flow *flow, unsigned from) {
@@ -69,9 +95,13 @@ static int pump(struct flow *flow, unsigned from) {
     size_t sent = 0;
     while (!leg->eof && sent < BUDGET) {
         if (!leg->count) {
-            ssize_t n = pull(leg, src);
+            ssize_t n = pull(leg, src, BUDGET - sent);
             if (n < 0 && errno == EINTR) continue;
-            if (n < 0) return errno == EAGAIN ? 0 : -1;
+            if (n < 0 && errno == EAGAIN) {
+                stats.source_waits++;
+                return 0;
+            }
+            if (n < 0) return -1;
             if (!n) {
                 leg->eof = true;
                 return shutdown(dst, SHUT_WR);
@@ -79,13 +109,20 @@ static int pump(struct flow *flow, unsigned from) {
             leg->count = (size_t)n;
             leg->off = 0;
         }
-        ssize_t n = push(leg, dst);
+        ssize_t n = push(leg, dst, BUDGET - sent);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) return errno == EAGAIN ? 0 : -1;
+        if (n < 0 && errno == EAGAIN) {
+            stats.dest_waits++;
+            return 0;
+        }
+        if (n < 0) return -1;
         if (!n) {
             errno = EIO;
             return -1;
         }
+        if ((size_t)n < leg->count && (size_t)n < BUDGET - sent) stats.partial_writes++;
+        if (leg->copying) stats.copied += (uint64_t)n;
+        else stats.spliced += (uint64_t)n;
         leg->off += (size_t)n;
         leg->count -= (size_t)n;
         sent += (size_t)n;
@@ -112,10 +149,7 @@ static void release(struct flow *flow) {
         struct leg *leg = &flow->out[side];
         close(flow->fd[side]);
         flow->fd[side] = -1;
-        if (leg->pipe[0] >= 0) {
-            close(leg->pipe[0]);
-            close(leg->pipe[1]);
-        }
+        if (leg->pipe[0] >= 0) pipe_release(leg);
         free(leg->buf);
     }
 }
@@ -183,11 +217,20 @@ int main(int argc, char **argv) {
             }
         }
     }
-    int rc = relay(ep, flows, count);
+    puts("ready");
+    fflush(stdout);
+    int rc = relay(ep, flows, count), error = errno;
     if (rc) perror("relay");
     for (unsigned i = 0; i < count; i++)
         if (flows[i].fd[0] >= 0) release(&flows[i]);
     close(ep);
     free(flows);
-    return rc != 0;
+    if (rc) return error == ECONNRESET ? 3 : 1;
+    printf("{\"spliced_bytes\":%" PRIu64 ",\"copied_bytes\":%" PRIu64
+           ",\"fallbacks\":%" PRIu64 ",\"source_eagain\":%" PRIu64 ",\"dest_eagain\":%" PRIu64
+           ",\"partial_writes\":%" PRIu64 ",\"pipes_opened\":%" PRIu64
+           ",\"min_pipe_capacity\":%d,\"max_pipe_capacity\":%d,\"peak_pipe_capacity\":%zu}\n",
+           stats.spliced, stats.copied, stats.fallbacks, stats.source_waits, stats.dest_waits,
+           stats.partial_writes, stats.pipes, stats.min_capacity, stats.max_capacity, stats.peak_capacity);
+    return 0;
 }
