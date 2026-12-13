@@ -1,8 +1,8 @@
-name: tunvless final dormant-cost parity
+name: tunvless queue syscall profile
 
 on:
   push:
-    branches: [perf/tunvless-p0-close-cost]
+    branches: [perf/tunvless-p0-queue-syscalls]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 env:
   UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
   DUPLEX: cb23b1e4f0db0d9d43293cc17cb341b808731011
-  COMBINED: 2b67d7a76731c9f79bd0c7eca8ef49f09cd0eac5
+  WAKEUP: 17b10b8726b080f0cc997b209d9e6ff3fa5d2557
 
 jobs:
   linux:
@@ -56,7 +56,7 @@ jobs:
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           make -C src/tunvless fetch
           mkdir results
-          for label in UPSTREAM DUPLEX COMBINED; do
+          for label in UPSTREAM DUPLEX WAKEUP; do
             sha=${!label}
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
@@ -66,17 +66,17 @@ jobs:
             sha256sum "$source/out/tunvless" >> results/variants.txt
           done
 
-      - name: Recheck dormant overhead on the final heads under loss
+      - name: Capture syscall counts and errors in separately traced trials
         shell: bash
         run: |
           sudo python3 src/tunvless/tests/bench/reality.py \
             --build "upstream=$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless" \
             --build "duplex-fix=$RUNNER_TEMP/DUPLEX/src/tunvless/out/tunvless" \
-            --build "combined-off=$RUNNER_TEMP/COMBINED/src/tunvless/out/tunvless" \
+            --build "wakeup=$RUNNER_TEMP/WAKEUP/src/tunvless/out/tunvless" \
             --routing kernel --flow vision --workload https --direction duplex \
             --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
             --xray ./xray --timeout 90 --keep-going \
-            --streams 4 --mib 8 --repeat 3 --profile loss --output results/loss
+            --streams 4 --mib 8 --repeat 1 --profile loss --syscalls --output results/loss
 
       - name: Make lab logs available to the artifact collector
         if: always()
