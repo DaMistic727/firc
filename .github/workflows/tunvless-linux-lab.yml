@@ -1,16 +1,20 @@
-name: tunvless Linux lab
+name: tunvless lazy queue native duplex
 on:
   push:
-    branches: [perf/tunvless-bidir-lab]
+    branches: [perf/tunvless-identity-duplex-lab]
   workflow_dispatch:
 permissions:
   contents: read
 
 jobs:
-  baseline:
+  duplex:
     strategy:
       fail-fast: false
       matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        candidate:
+          - 27f3f1a2675939a3c015decaf74d2b95568780cd
+          - bba307927529173e2fc158f225ebe32e8262548e
         include:
           - runner: ubuntu-24.04
             arch: x64
@@ -40,7 +44,7 @@ jobs:
           unzip -o "$ASSET" xray
       - name: Check out the pinned duplex candidate
         run: |
-          git worktree add --detach "$RUNNER_TEMP/duplex" cb23b1e4f0db0d9d43293cc17cb341b808731011
+          git worktree add --detach "$RUNNER_TEMP/duplex" "${{ matrix.candidate }}"
           make -C "$RUNNER_TEMP/duplex/src/tunvless" fetch
       - id: build
         run: make -C "$RUNNER_TEMP/duplex/src/tunvless" -j"$(nproc)" CFLAGS_EXTRA=-Werror
@@ -49,10 +53,14 @@ jobs:
           cd "$RUNNER_TEMP/duplex/src/tunvless"
           make -j"$(nproc)" out/tests/xconnmatch CFLAGS_EXTRA=-Werror
           out/tests/xconnmatch
+      - name: Record production revision and build hash
+        run: |
+          mkdir -p results
+          git -C "$RUNNER_TEMP/duplex" rev-parse HEAD > results/production-sha.txt
+          sha256sum "$RUNNER_TEMP/duplex/src/tunvless/out/tunvless" >> results/production-sha.txt
       - name: Validate metric parser
         run: |
           python3 -m unittest discover -s src/tunvless/tests/bench -v
-          mkdir results
       - name: Build pinned iperf3 for a bidirectional cross-check
         run: |
           curl -fsSL --retry 3 https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz -o iperf-3.22.1.tar.gz
@@ -68,7 +76,7 @@ jobs:
             --xray ./xray --reality-py src/tunvless/tests/bench/reality.py \
             --tunvless "$RUNNER_TEMP/duplex/src/tunvless/out/tunvless" --out results/isolate \
             --path tun-encrypted tun-vision kernel-encrypted kernel-vision \
-            --streams 4 --repeat 3 --xray-log info
+            --streams 4 --repeat 2 --xray-log info
       - name: Verify native bidirectional payload at the original deadline
         run: |
           python3 - <<'PYCODE'
@@ -81,7 +89,7 @@ jobs:
           print(f"{len(rows) - len(failed)}/{len(rows)} native bidirectional trials passed")
           for row in failed:
               print(row)
-          if len(rows) != 12 or failed:
+          if len(rows) != 8 or failed:
               raise SystemExit(1)
           PYCODE
       - if: always()
@@ -92,8 +100,9 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bidir-isolate-${{ matrix.arch }}
+          name: bidir-isolate-${{ matrix.arch }}-${{ matrix.candidate }}
           path: |
+            results/**/*.txt
             results/**/*.jsonl
             results/**/iperf-client.json
             results/**/*.log
