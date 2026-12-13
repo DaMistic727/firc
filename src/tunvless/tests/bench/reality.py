@@ -266,7 +266,7 @@ class Lab:
             "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
                 {"action": "allow", "network": "tcp", "ip": [TARGET], "port": self.target_ports},
                 *([{"action": "allow", "network": "udp", "ip": [TARGET], "port": self.target_ports}]
-                  if self.args.iperf_udp_rate else []),
+                  if getattr(self.args, "iperf_udp_rate", None) else []),
                 {"action": "block", "delay": 0},
             ]}}],
         }
@@ -399,10 +399,12 @@ table ip bench {{
         options = {"download": ["-R"], "upload": [], "duplex": ["--bidir"]}[direction]
         cmd = ["ip", "netns", "exec", self.client, "iperf3", "-J", "-c", TARGET,
                "-p", str(port), "-P", str(streams), "-t", str(seconds), *options]
-        if self.args.iperf_udp_rate:
-            cmd += ["-u", "-b", self.args.iperf_udp_rate, "-l", "1200"]
-        if self.args.iperf_tcp_window:
-            cmd += ["-w", self.args.iperf_tcp_window]
+        udp_rate = getattr(self.args, "iperf_udp_rate", None)
+        tcp_window = getattr(self.args, "iperf_tcp_window", None)
+        if udp_rate:
+            cmd += ["-u", "-b", udp_rate, "-l", "1200"]
+        if tcp_window:
+            cmd += ["-w", tcp_window]
         name = f"{'warm-' if warm else ''}iperf{suffix}"
         path = folder / f"{name}.json"
         log = folder / f"{name}.log"
