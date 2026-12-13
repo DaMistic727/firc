@@ -1,8 +1,8 @@
-name: tunvless disabled Vision loss confirmation
+name: tunvless single-owner workers confirmation
 
 on:
   push:
-    branches: [perf/tunvless-vision-dormant-loss]
+    branches: [perf/tunvless-workers-dormant-clean]
   workflow_dispatch:
 
 permissions:
@@ -10,7 +10,7 @@ permissions:
 
 env:
   UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
-  VISION: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
+  WORKERS: c413013bb8016b91ae55b06c432d96f13b2b369b
 
 jobs:
   linux:
@@ -51,7 +51,7 @@ jobs:
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           make -C src/tunvless fetch
           mkdir results
-          for label in UPSTREAM VISION; do
+          for label in UPSTREAM WORKERS; do
             sha=${!label}
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
@@ -61,18 +61,17 @@ jobs:
             sha256sum "$source/out/tunvless" >> results/variants.txt
           done
 
-      - name: Repeat loss measurements with Vision disabled
+      - name: Repeat clean measurements with one owner
         shell: bash
         run: |
           upstream="$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless"
-          vision="$RUNNER_TEMP/VISION/src/tunvless/out/tunvless"
+          workers="$RUNNER_TEMP/WORKERS/src/tunvless/out/tunvless"
           sudo python3 src/tunvless/tests/bench/reality.py \
-            --build "upstream=$upstream" --build "vision-w1-s0=$vision" \
-            --build-env "vision-w1-s0:STEER_VISION_SPLICE=0" \
+            --build "upstream=$upstream" --build "workers-w1-s0=$workers" \
             --routing kernel --flow vision --workload https --direction duplex \
             --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
             --xray ./xray --timeout 90 --keep-going \
-            --streams 4 --mib 8 --repeat 7 --profile loss --output results/loss
+            --streams 16 --mib 32 --repeat 7 --profile clean --output results/clean
 
       - name: Make lab logs available to the artifact collector
         if: always()
