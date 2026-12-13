@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
-      CANDIDATE: ${{ inputs.candidate_sha || 'e236c37aa2f1600e5bd55dbee730ecb590c1a644' }}
+      CANDIDATE: ${{ inputs.candidate_sha || '09114433185012907dd309ab2f79a772f3a287e5' }}
       KERNEL_RELEASE: 4.19.0-27-cloud-amd64
       KERNEL_PACKAGE: linux-image-4.19.0-27-cloud-amd64_4.19.316-1_amd64.deb
       KERNEL_SHA256: 6461700294ed6108381d84f6bf004bfc0525b27a9075535f95ec354762760ad0
