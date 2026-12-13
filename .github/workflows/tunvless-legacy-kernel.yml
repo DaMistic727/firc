@@ -32,7 +32,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends busybox-static cpio qemu-system-x86
 
-      - name: Build static relay tests from the pinned candidate
+      - name: Build relay tests from the pinned candidate
         shell: bash
         run: |
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
@@ -40,7 +40,8 @@ jobs:
           mkdir "$source_dir"
           git archive "$CANDIDATE" src/tunvless src/backend-c | tar -x -C "$source_dir"
           make -C "$source_dir/src/tunvless" -j2 CC='cc -static' CFLAGS_EXTRA=-Werror \
-            out/tests/rawrelaymatch out/tests/tunnelmatch
+            out/tests/rawrelaymatch
+          make -C "$source_dir/src/tunvless" -j2 CFLAGS_EXTRA=-Werror out/tests/tunnelmatch
           printf 'Candidate: %s\n' "$CANDIDATE"
           sha256sum "$source_dir/src/tunvless/out/tests/"{rawrelaymatch,tunnelmatch}
 
@@ -59,6 +60,11 @@ jobs:
           sudo mknod "$guest/root/dev/console" c 5 1
           install -m 755 "$RUNNER_TEMP/legacy-source/src/tunvless/out/tests/"{rawrelaymatch,tunnelmatch} \
             "$guest/root/bin/"
+          # tunnelmatch interposes libc functions through dlsym(RTLD_NEXT).
+          libraries=$(ldd "$guest/root/bin/tunnelmatch")
+          while IFS= read -r library; do
+            cp --dereference --parents "$library" "$guest/root"
+          done < <(awk '/=> \// { print $3 } /^[[:space:]]*\// { print $1 }' <<< "$libraries")
           cat > "$guest/root/init" <<'INIT'
           #!/bin/sh
           set -eu
