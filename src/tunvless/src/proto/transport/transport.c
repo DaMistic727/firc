@@ -7,10 +7,12 @@
 #define _GNU_SOURCE
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #include "transport.h"
 #include "xconn.h"
@@ -19,6 +21,95 @@
 #include "fmlink.h"
 #include "vless.h"
 #include "certverify.h"
+
+/* ---- unmasked TCP send queue -------------------------------------------------------- */
+
+static size_t tx_head_len(const struct tr_tx *q) {
+    size_t tail = q->cap - q->head;
+    return q->len < tail ? q->len : tail;
+}
+
+static int tx_grow(struct tr_tx *q, size_t need) {
+    size_t cap = q->cap ? q->cap : 4096;
+    while (cap < need) cap *= 2;
+    unsigned char *buf = malloc(cap);
+    if (!buf) return -1;
+    if (q->len) {
+        size_t first = tx_head_len(q);
+        memcpy(buf, q->buf + q->head, first);
+        memcpy(buf + first, q->buf, q->len - first);
+    }
+    free(q->buf);
+    q->buf = buf;
+    q->head = 0;
+    q->cap = (uint32_t)cap;
+    return 0;
+}
+
+static ssize_t tx_try(int fd, const void *first, size_t n, const void *second, size_t rest) {
+    ssize_t sent;
+    do {
+        const int flags = MSG_NOSIGNAL | MSG_DONTWAIT;
+        if (rest) {
+            struct iovec pieces[] = { { (void *)first, n }, { (void *)second, rest } };
+            const struct msghdr msg = { .msg_iov = pieces, .msg_iovlen = 2 };
+            sent = sendmsg(fd, &msg, flags);
+        } else {
+            sent = send(fd, first, n, flags);
+        }
+    } while (sent < 0 && errno == EINTR);
+    return sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : sent;
+}
+
+ssize_t tr_tx_send(struct tr_tx *q, int fd, const void *d, size_t n) {
+    if (q->failed) return TR_EIO;
+    if (!n) return 0;
+    const unsigned char *data = d;
+    size_t left = n;
+    if (!q->len) {
+        ssize_t sent = tx_try(fd, data, n, NULL, 0);
+        if (sent < 0) goto fail;
+        left -= (size_t)sent;
+        if (!left) return (ssize_t)n;
+        data += sent;
+    }
+    /* vl_send budgets space before changing Vision or TLS state. Treat a caller exceeding
+     * that bound, or an allocation failure after a short write, as a terminal write error. */
+    if (left > TR_TX_CAP - q->len ||
+        (q->len + left > q->cap && tx_grow(q, q->len + left))) goto fail;
+    size_t at = (q->head + q->len) & (q->cap - 1);
+    size_t first = q->cap - at;
+    if (first > left) first = left;
+    memcpy(q->buf + at, data, first);
+    memcpy(q->buf, data + first, left - first);
+    q->len += (uint32_t)left;
+    return (ssize_t)n;
+
+fail:
+    q->failed = 1;
+    return TR_EIO;
+}
+
+static int tx_kick(struct tr_tx *q, int fd, int *next_ms) {
+    if (q->failed) return TR_EIO;
+    if (!q->len) return 0;
+    size_t first = tx_head_len(q);
+    ssize_t sent = tx_try(fd, q->buf + q->head, first, q->buf, q->len - first);
+    if (sent < 0) {
+        q->failed = 1;
+        return TR_EIO;
+    }
+    q->len -= (uint32_t)sent;
+    if (q->len) {
+        q->head = (q->head + (uint32_t)sent) & (q->cap - 1);
+        *next_ms = 0;
+    } else {
+        free(q->buf);
+        q->buf = NULL;
+        q->head = q->cap = 0;
+    }
+    return 0;
+}
 
 /* ---- link I/O ------------------------------------------------------------------------ */
 
@@ -65,8 +156,8 @@ int tr_link_read(void *ctx, unsigned char *d, size_t cap, size_t *got) {
 }
 
 ssize_t tr_lk_send(struct tr_link *l, const void *d, size_t n) {
-    struct fm_link *queue = tls13_tx_queue(&l->tls);
-    if (queue) return fm_send(queue, l->fd, d, n, l->tx_direct);
+    if (l->tls.fm) return fm_send(l->tls.fm, l->fd, d, n, l->tx_direct);
+    if (l->tls.tx_queue.enabled) return tr_tx_send(&l->tls.tx_queue, l->fd, d, n);
     /* send with MSG_NOSIGNAL, not write: a socket closed by the node fails the write (EPIPE)
      * instead of raising SIGPIPE, even in a process that did not ignore it (the tests). Over
      * TLS, tls13_write relies on main ignoring SIGPIPE (src/main.c). */
@@ -88,8 +179,8 @@ void tr_link_close(struct tr_link *l) {
     l->fd = -1;
     fm_link_free(l->tls.fm);
     l->tls.fm = NULL;
-    fm_link_free(l->tls.tx_queue);
-    l->tls.tx_queue = NULL;
+    free(l->tls.tx_queue.buf);
+    l->tls.tx_queue = (struct tr_tx){0};
     /* The cipher contexts live on the heap and leak over thousands of connections if not freed.
      * Also called for a link that never reached TLS: freeing an empty state is harmless, and
      * this place need not know how far the handshake got. */
@@ -187,23 +278,19 @@ void transport_set_loop(struct transport *t) {
     if (!own_links(t) && t->link.tls.fm) fm_set_loop(t->link.tls.fm, 1);
 }
 
-int transport_enable_tx_queue(struct transport *t) {
-    if (t->fr != &tr_tcp || t->enc || tls13_tx_queue(&t->link.tls)) return 0;
-    /* The socket stays blocking for handshakes and probes. An active TCP stream on the
-     * tunnel loop uses the same write queue as masked links, with no transformations. */
-    struct fm_link *queue = fm_link_new_ops(NULL, NULL, 0);
-    if (!queue) return TR_EIO;
-    fm_set_loop(queue, 1);
-    t->link.tls.tx_queue = queue;
-    return 0;
+void transport_enable_tx_queue(struct transport *t) {
+    /* Leave handshakes and probes on the blocking socket. Allocate only the backlog of
+     * an active unmasked TCP stream if its first nonblocking send falls short. */
+    if (t->fr == &tr_tcp && !t->enc && !t->link.tls.fm) t->link.tls.tx_queue.enabled = 1;
 }
 
 int transport_tx_pending(const struct transport *t) {
-    return t->fr == &tr_tcp && fm_tx_pending(tls13_tx_queue(&t->link.tls));
+    return t->fr == &tr_tcp && (t->link.tls.tx_queue.len || fm_tx_pending(t->link.tls.fm));
 }
 
 int transport_idle(const struct transport *t) {
-    return !t->fr || (!t->fr->due && (own_links(t) || !tls13_tx_queue(&t->link.tls)));
+    return !t->fr || (!t->fr->due && (own_links(t) ||
+           (!t->link.tls.fm && !t->link.tls.tx_queue.enabled)));
 }
 
 int transport_due(struct transport *t, uint64_t now_ms, int *next_ms) {
@@ -211,14 +298,14 @@ int transport_due(struct transport *t, uint64_t now_ms, int *next_ms) {
     if (!t->fr) return 0;
     if (t->fr->due) return t->fr->due(t, now_ms, next_ms);
     if (own_links(t)) return 0;
-    struct fm_link *queue = tls13_tx_queue(&t->link.tls);
-    return queue ? fm_kick(queue, t->link.fd, now_ms, next_ms) : 0;
+    if (t->link.tls.fm) return fm_kick(t->link.tls.fm, t->link.fd, now_ms, next_ms);
+    return tx_kick(&t->link.tls.tx_queue, t->link.fd, next_ms);
 }
 
 long transport_queue_room(struct transport *t) {
     if (!t->fr || own_links(t)) return -1;
-    struct fm_link *queue = tls13_tx_queue(&t->link.tls);
-    return queue ? (long)fm_room(queue) : -1;
+    if (t->link.tls.fm) return (long)fm_room(t->link.tls.fm);
+    return t->link.tls.tx_queue.enabled ? (long)(TR_TX_CAP - t->link.tls.tx_queue.len) : -1;
 }
 
 int transport_write(struct transport *t, const unsigned char *d, size_t n) {

@@ -20,6 +20,8 @@
 
 ssize_t __real_send(int fd, const void *b, size_t n, int fl);
 static long g_send_ok, g_send_again;
+static int g_tx_limit_fd = -1;
+static size_t g_tx_send_limit;
 
 void *__real_malloc(size_t n);
 static int g_chunk_fail;
@@ -53,6 +55,10 @@ void *__wrap_calloc(size_t k, size_t n) {
 }
 
 ssize_t __wrap_send(int fd, const void *b, size_t n, int fl) {
+    if (g_tx_limit_fd >= 0 && fd == g_tx_limit_fd) {
+        if (!g_tx_send_limit) { errno = EAGAIN; return -1; }
+        if (n > g_tx_send_limit) n = g_tx_send_limit;
+    }
     ssize_t r = __real_send(fd, b, n, fl);
     if (r >= 0) g_send_ok++;
     else if (errno == EAGAIN || errno == EWOULDBLOCK) g_send_again++;
@@ -4135,7 +4141,9 @@ static void t_transport_backpressure(void) {
         check("TCP backpressure: TLS record keys", 0, 1);
         goto out;
     }
-    check("TCP backpressure: enable the owner loop queue", 0, transport_enable_tx_queue(&slow));
+    transport_enable_tx_queue(&slow);
+    check("TCP backpressure: enables without allocating", 1,
+          slow.link.tls.tx_queue.enabled && slow.link.tls.tx_queue.buf == NULL);
     check("TCP backpressure: Vision direct copy stays eligible", 1,
           transport_can_tx_direct(&slow) && !slow.link.tls.fm);
     static const unsigned char message[] = "queued TLS payload";
@@ -4165,8 +4173,9 @@ static void t_transport_backpressure(void) {
     fast.fr = &tr_tcp;
     fast.link.fd = other[0];
     fast.link.plain = 1;
-    check("TCP backpressure: enable the independent stream queue", 0, transport_enable_tx_queue(&fast));
+    transport_enable_tx_queue(&fast);
     check("TCP backpressure: independent stream sends", 0, transport_write(&fast, raw, sizeof raw));
+    check("TCP backpressure: immediate writes never allocate", 1, fast.link.tls.tx_queue.buf == NULL);
     n = recv(other[1], fill, sizeof fill, MSG_DONTWAIT);
     check("TCP backpressure: independent peer sees all bytes", 1,
           n == (ssize_t)sizeof raw && !memcmp(fill, raw, sizeof raw));
@@ -4182,6 +4191,7 @@ static void t_transport_backpressure(void) {
     check("TCP backpressure: flush after the peer reads", 0, transport_due(&slow, gap_ms(), &next));
     check("TCP backpressure: empty queue disarms writability", -1, next);
     check("TCP backpressure: direct handoff after the queue drains", 0, transport_tx_pending(&slow));
+    check("TCP backpressure: drain releases the queue buffer", 1, slow.link.tls.tx_queue.buf == NULL);
     check("TCP backpressure: queue room restored", FM_Q_MAX, transport_queue_room(&slow));
     size_t got;
     check("TCP backpressure: deferred TLS record decrypts", 0, tls13_read(&peer, fill, sizeof fill, &got));
@@ -4197,6 +4207,48 @@ static void t_transport_backpressure(void) {
 out:
     tls13_free(&peer);
     tr_link_close(&slow.link);
+    close(pair[1]);
+}
+
+static void t_transport_tx_ring(void) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+        check("TCP TX ring: socketpair", 0, 1);
+        return;
+    }
+    static struct transport t;
+    t.fr = &tr_tcp;
+    t.link.fd = pair[0];
+    t.link.plain = 1;
+    transport_enable_tx_queue(&t);
+    unsigned char data[4096 + 1000], got[sizeof data];
+    for (size_t i = 0; i < sizeof data; i++) data[i] = (unsigned char)(i * 13);
+    g_tx_limit_fd = pair[0];
+    g_tx_send_limit = 0;
+    check("TCP TX ring: queue the first write", 0, transport_write(&t, data, 4096));
+    g_tx_send_limit = 1000;
+    int next;
+    check("TCP TX ring: partial drain", 0, transport_due(&t, 0, &next));
+    check("TCP TX ring: partial drain keeps write wake armed", 0, next);
+    check("TCP TX ring: append across end", 0, transport_write(&t, data + 4096, 1000));
+    check("TCP TX ring: append reuses freed space", 4096, t.link.tls.tx_queue.cap);
+    g_tx_limit_fd = -1;
+    check("TCP TX ring: flush both spans", 0, transport_due(&t, 0, &next));
+    check("TCP TX ring: complete drain disarms wake", -1, next);
+    size_t n = peer_drain(pair[1], got, sizeof got, 100);
+    check("TCP TX ring: wrapped bytes arrive in order", 1,
+          n == sizeof data && !memcmp(got, data, sizeof data));
+
+    g_tx_limit_fd = pair[0];
+    g_tx_send_limit = 0;
+    static const unsigned char full[TR_TX_CAP];
+    check("TCP TX ring: queue bounded maximum", 0, transport_write(&t, full, sizeof full));
+    check("TCP TX ring: room exhausted", 0, transport_queue_room(&t));
+    check("TCP TX ring: exceeding the bound fails", TR_EIO, transport_write(&t, data, 1));
+    check("TCP TX ring: failure stays visible at drain", TR_EIO, transport_due(&t, 0, &next));
+    check("TCP TX ring: bound never exceeded", TR_TX_CAP, t.link.tls.tx_queue.cap);
+    g_tx_limit_fd = -1;
+    tr_link_close(&t.link);
     close(pair[1]);
 }
 
@@ -6271,6 +6323,7 @@ int main(void) {
     t_xconn_gap_empty();
     t_xconn_gap_shared();
     t_transport_backpressure();
+    t_transport_tx_ring();
     t_transport_due();
     t_xconn_piece_cost();
     t_sd_xconn_window_once();

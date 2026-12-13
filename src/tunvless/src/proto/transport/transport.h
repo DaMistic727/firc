@@ -573,7 +573,7 @@ static inline uint64_t tr_mono_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 void transport_set_loop(struct transport *t);
-int transport_enable_tx_queue(struct transport *t);
+void transport_enable_tx_queue(struct transport *t);
 /* Bytes still in the transport's user-space TCP write queue. */
 int transport_tx_pending(const struct transport *t);
 int transport_idle(const struct transport *t);

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "scrypto.h"
+#include "trtx.h"
 
 #define TLS13_MAX_REC   16640          /* 2^14 + 256: RFC 8446 limit for a protected record */
 #define TLS13_MAX_PLAIN 16384
@@ -74,7 +75,7 @@ struct fm_link;
 struct tls13 {
     int fd;
     struct fm_link *fm;
-    struct fm_link *tx_queue;         /* optional send queue for a link without a mask */
+    struct tr_tx tx_queue;
     int ready;
     /* Read buffer: take everything the socket has in one call and assemble records from here.
      * Without it each record cost several system calls and a wait for the rest of it
@@ -104,10 +105,6 @@ struct tls13 {
     struct sc_hash_ctx tr384;
     size_t hash_n;                  /* 32 or 48, known after ServerHello */
 };
-
-static inline struct fm_link *tls13_tx_queue(const struct tls13 *t) {
-    return t->fm ? t->fm : t->tx_queue;
-}
 
 /* client_hello: the record ALREADY sent to the server, 5-byte record header included (for the
  * transcript).

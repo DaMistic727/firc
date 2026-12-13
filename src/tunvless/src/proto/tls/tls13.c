@@ -200,9 +200,8 @@ static int read_record(struct tls13 *t, unsigned char *type, unsigned char **bod
 }
 
 static int send_all(struct tls13 *t, const unsigned char *d, size_t n) {
-    struct fm_link *queue = tls13_tx_queue(t);
-    if (queue) {
-        ssize_t w = fm_send(queue, t->fd, d, n, 0);
+    if (t->fm || t->tx_queue.enabled) {
+        ssize_t w = t->fm ? fm_send(t->fm, t->fd, d, n, 0) : tr_tx_send(&t->tx_queue, t->fd, d, n);
         return w < 0 ? (int)w : 0;
     }
     size_t sent = 0;

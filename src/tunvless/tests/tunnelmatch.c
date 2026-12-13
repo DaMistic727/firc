@@ -247,7 +247,7 @@ void transport_close(struct transport *c) {
 }
 void transport_moved(struct transport *c) { (void)c; }
 void transport_set_loop(struct transport *c) { (void)c; }
-int transport_enable_tx_queue(struct transport *c) { (void)c; return 0; }
+void transport_enable_tx_queue(struct transport *c) { (void)c; }
 int transport_idle(const struct transport *c) { (void)c; return g_idle; }
 int transport_due(struct transport *c, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
@@ -706,7 +706,7 @@ static void t_empty_tcp_queue_window(void) {
     struct vl_sess *s = SESS(c);
     int queue;
     s->t.fr = &tr_tcp;
-    s->t.link.tls.tx_queue = (void *)&queue;
+    s->t.link.tls.tx_queue.enabled = 1;
     s->header_sent = 1;
     uint32_t save_wnd = g_rcv_wnd;
     uint8_t save_shift = g_rcv_shift;
@@ -737,7 +737,7 @@ static void t_empty_tcp_queue_window(void) {
     check(vless_dialer.room(&g_node, s) <= 65535,
           "TCP queue window: another transport does not take the identity shortcut");
     s->t.fr = &tr_tcp;
-    s->t.link.tls.tx_queue = NULL;
+    s->t.link.tls.tx_queue.enabled = 0;
     s->t.link.tls.fm = (void *)&queue;
     check(((uint32_t)rcv_win_field(c) << g_rcv_shift) <= 65535,
           "TCP queue window: an empty finalmask queue remains a window limit");
