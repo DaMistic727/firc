@@ -4944,6 +4944,8 @@ static void *worker_loop(void *arg) {
 
     while ((rc = loop_turn(L, 1000)) == 0) {}
     if (w->tcp) {
+        /* TCP-only owners leave before the TUN stop handler reports its totals. */
+        splice_report();
         if (rc < 0) fprintf(stderr, LOG_W "kernel TCP worker %d stopped: %s\n", w->id, strerror(errno));
         tcp_retire(w->tcp, rc > 0);
         if (g_dl->ops->mux && g_dl->ops->mux->stop) g_dl->ops->mux->stop();
