@@ -1,8 +1,8 @@
-name: tunvless queue syscall profile
+name: tunvless lazy TCP queue A/B
 
 on:
   push:
-    branches: [perf/tunvless-p0-queue-syscalls]
+    branches: [perf/tunvless-p0-queue-counters]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 env:
   UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
   DUPLEX: cb23b1e4f0db0d9d43293cc17cb341b808731011
-  WAKEUP: 17b10b8726b080f0cc997b209d9e6ff3fa5d2557
+  IDENTITY: 27f3f1a2675939a3c015decaf74d2b95568780cd
 
 jobs:
   linux:
@@ -38,7 +38,7 @@ jobs:
       - name: Install Linux test tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iperf3 strace ethtool
+          sudo apt-get install -y --no-install-recommends nftables iperf3 ethtool
           sudo modprobe sch_netem
 
       - name: Fetch and verify Xray
@@ -56,7 +56,7 @@ jobs:
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           make -C src/tunvless fetch
           mkdir results
-          for label in UPSTREAM DUPLEX WAKEUP; do
+          for label in UPSTREAM DUPLEX IDENTITY; do
             sha=${!label}
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
@@ -66,17 +66,54 @@ jobs:
             sha256sum "$source/out/tunvless" >> results/variants.txt
           done
 
-      - name: Capture syscall counts and errors in separately traced trials
+      - name: Timed runs with unmodified binaries
         shell: bash
         run: |
           sudo python3 src/tunvless/tests/bench/reality.py \
             --build "upstream=$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless" \
             --build "duplex-fix=$RUNNER_TEMP/DUPLEX/src/tunvless/out/tunvless" \
-            --build "wakeup=$RUNNER_TEMP/WAKEUP/src/tunvless/out/tunvless" \
+            --build "lazy-queue=$RUNNER_TEMP/IDENTITY/src/tunvless/out/tunvless" \
             --routing kernel --flow vision --workload https --direction duplex \
             --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
             --xray ./xray --timeout 90 --keep-going \
-            --streams 4 --mib 8 --repeat 1 --profile loss --syscalls --output results/loss
+            --streams 4 --mib 12 --repeat 3 --profile loss clean --output results/timing
+
+      - name: Native candidate regression tests
+        if: always()
+        run: |
+          make -C "$RUNNER_TEMP/IDENTITY/src/tunvless" -j"$(nproc)" test > results/native-test.log 2>&1 || {
+            tail -100 results/native-test.log
+            exit 1
+          }
+
+      - name: Instrument disposable worktrees and collect counts under loss
+        if: always()
+        shell: bash
+        run: |
+          bench="$GITHUB_WORKSPACE/src/tunvless/tests/bench"
+          object="$RUNNER_TEMP/queue-io.o"
+          cc -O2 -Wall -Wextra -Werror -c "$bench/queue-io.c" -o "$object"
+          hooks="$object -Wl,--wrap=send,--wrap=sendmsg,--wrap=write,--wrap=epoll_wait,--wrap=_exit"
+          for label in UPSTREAM DUPLEX IDENTITY; do
+            source="$RUNNER_TEMP/$label/src/tunvless"
+            if [ "$label" != UPSTREAM ]; then
+              python3 "$bench/instrument-queue.py" "$source" "$label"
+            fi
+            rm "$source/out/tunvless"
+            make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror LDFLAGS="$hooks"
+            printf '%s %s\n' "$label" "$(git -C "$source" rev-parse HEAD)" >> results/instrumented.txt
+            sha256sum "$source/out/tunvless" >> results/instrumented.txt
+          done
+          sudo python3 "$bench/reality.py" \
+            --build "upstream=$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless" \
+            --build "duplex-fix=$RUNNER_TEMP/DUPLEX/src/tunvless/out/tunvless" \
+            --build "lazy-queue=$RUNNER_TEMP/IDENTITY/src/tunvless/out/tunvless" \
+            --routing kernel --flow vision --workload https --direction duplex \
+            --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
+            --xray ./xray --timeout 90 --keep-going \
+            --streams 4 --mib 12 --repeat 1 --profile loss --output results/diagnostic
+          sudo rg --no-heading QUEUE_AUDIT results/diagnostic -g tun.log | tee results/queue-counters.txt
+          test "$(wc -l < results/queue-counters.txt)" -eq 3
 
       - name: Make lab logs available to the artifact collector
         if: always()
