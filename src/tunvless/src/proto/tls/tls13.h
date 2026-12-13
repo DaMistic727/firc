@@ -195,6 +195,10 @@ size_t tls13_buffered(const struct tls13 *t);
 size_t tls13_take_pending(struct tls13 *t, unsigned char *out, size_t cap);
 
 int tls13_seal(struct tls13 *t, const unsigned char *d, size_t n, unsigned char *out, size_t cap, size_t *out_n);
+#define TLS13_RECORD_HEADER 5u
+#define TLS13_RECORD_OVERHEAD 22u
+/* Plaintext is at wire + TLS13_RECORD_HEADER. May replace it with ciphertext. */
+int tls13_write_prepared(struct tls13 *t, unsigned char *wire, size_t n, size_t cap);
 
 /* The most plaintext the next application record may carry: 1186 per record sent, 16384 from the 14th. */
 static inline size_t tls13_plain_cap_at(uint64_t seq) {

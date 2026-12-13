@@ -207,6 +207,11 @@ int transport_write(struct transport *c, const unsigned char *d, size_t n) {
     }
     return rc;
 }
+int transport_write_prepared(struct transport *t, unsigned char *wire, size_t n, size_t cap) {
+    (void)cap;
+    return transport_write(t, wire + TLS13_RECORD_HEADER, n);
+}
+
 int transport_whole_writes(const struct transport *t) { (void)t; return g_whole; }
 const struct transport_ops tr_grpc = { .name = "grpc" };
 int transport_read_zc(struct transport *c, unsigned char *buf, size_t cap,

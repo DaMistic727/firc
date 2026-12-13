@@ -382,6 +382,7 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s);
 /* Data exchange in the form the node's transport needs. Callers do not know the transport, so
  * no caller can forget it and send the stream in the wrong wrapping. */
 int transport_write(struct transport *t, const unsigned char *d, size_t n);
+int transport_write_prepared(struct transport *t, unsigned char *wire, size_t n, size_t cap);
 int transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *got);
 
 /* Bytes of the caller's data a transport_write can take now, after the transport's own framing

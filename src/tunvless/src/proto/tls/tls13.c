@@ -907,7 +907,7 @@ int tls13_seal(struct tls13 *t, const unsigned char *d, size_t n, unsigned char 
         unsigned char *r = out + o;
         r[0] = 0x17; r[1] = 0x03; r[2] = 0x03;
         r[3] = (unsigned char)(total >> 8); r[4] = (unsigned char)total;
-        memmove(r + 5, d, chunk);
+        if (r + 5 != d) memmove(r + 5, d, chunk);
         r[5 + chunk] = 0x17;                    /* inner type: application_data */
         if (tls13_aead_seal(&t->wr, t->wr_seq++, r, 5, r + 5, chunk + 1, r + 5 + chunk + 1) != 0)
             return TLS13_ECRYPTO;
@@ -934,6 +934,18 @@ int tls13_write(struct tls13 *t, const unsigned char *data, size_t n) {
         n -= chunk;
     }
     return 0;
+}
+
+int tls13_write_prepared(struct tls13 *t, unsigned char *wire, size_t n, size_t cap) {
+    /* A second record needs its own headroom. Fall back before changing the
+     * input so record boundaries and the initial size ramp remain intact. */
+    if (n > tls13_plain_cap(t) || cap < TLS13_RECORD_OVERHEAD ||
+        n > cap - TLS13_RECORD_OVERHEAD)
+        return tls13_write(t, wire + TLS13_RECORD_HEADER, n);
+
+    size_t wire_n;
+    int rc = tls13_seal(t, wire + TLS13_RECORD_HEADER, n, wire, cap, &wire_n);
+    return rc ? rc : send_all(t, wire, wire_n);
 }
 
 /* Read EXACTLY ONE record. It may carry no data: then zero bytes with code 0, a success.

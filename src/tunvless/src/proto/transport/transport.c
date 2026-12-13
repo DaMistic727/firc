@@ -206,6 +206,12 @@ int transport_write(struct transport *t, const unsigned char *d, size_t n) {
     return t->fr->write(t, d, n);
 }
 
+int transport_write_prepared(struct transport *t, unsigned char *wire, size_t n, size_t cap) {
+    if (t->fr == &tr_tcp && !t->enc && !t->link.plain && !t->link.tx_direct && !t->link.tls.fm)
+        return tls13_write_prepared(&t->link.tls, wire, n, cap);
+    return transport_write(t, wire + TLS13_RECORD_HEADER, n);
+}
+
 long transport_room(struct transport *t) {
     if (!t->fr || !t->fr->room) return -1;
     long r = t->fr->room(t);

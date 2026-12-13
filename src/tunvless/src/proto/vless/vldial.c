@@ -348,7 +348,8 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     /* out is needed only to join the header or the Vision frames and the data into one buffer.
      * Usually there is nothing to join (the header goes once per connection, and Vision pads
      * only the first few writes), and the data goes straight from the packet, uncopied. */
-    unsigned char out[TUNNEL_BUF];
+    unsigned char wire[TUNNEL_BUF + TLS13_RECORD_OVERHEAD];
+    unsigned char *out = wire + TLS13_RECORD_HEADER;
     const unsigned char *body = data;
     size_t len = 0;
 
@@ -367,7 +368,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
             /* Mux has no port and address in the header (vless_build_request): the
              * v1.mux.cool:666 service is implied by the command. */
             len = vless_build_request(s->uuid, VLESS_CMD_MUX, NULL, NULL, 0, 0, node->flow,
-                                      out, sizeof(out));
+                                      out, TUNNEL_BUF);
             if (!len) return SEND_FATAL;
         }
     } else if (!s->header_sent) {
@@ -380,7 +381,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
          * dport is already in host order (struct flow_key in tun.h). */
         len = vless_build_request(s->uuid, udp ? VLESS_CMD_UDP : VLESS_CMD_TCP,
                                   s->host[0] ? s->host : NULL, k->dst.b, k->v6 ? 16 : 4, k->dport,
-                                  udp ? NULL : node->flow, out, sizeof(out));
+                                  udp ? NULL : node->flow, out, TUNNEL_BUF);
         if (!len) return SEND_FATAL;
     }
 
@@ -403,13 +404,13 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     size_t fn = 0;
     if (node->flow[0] && n && (s->vis.is_padding || vision_filtering(&s->vis)))
         wr = vision_wrap(&s->vis, data, n, transport_can_tx_direct(&s->t), out + len,
-                         sizeof(out) - len, &fn);
+                         TUNNEL_BUF - len, &fn);
     if (wr == VISION_EFIT) return SEND_FATAL;
     if (!wr) {
         len += fn;
         body = out;
     } else if (len) {
-        if (len + n > sizeof(out)) return SEND_FATAL;
+        if (len + n > TUNNEL_BUF) return SEND_FATAL;
         if (n) memcpy(out + len, data, n);
         len += n;
         body = out;
@@ -429,7 +430,9 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         }
         first = VL_UP_WRITE;
     }
-    int rc = transport_write(&s->t, body, first);
+    int rc = body == out && first == len
+           ? transport_write_prepared(&s->t, wire, len, sizeof wire)
+           : transport_write(&s->t, body, first);
     if (rc == H2_EWINDOW) {
         /* The HTTP/2 window is closed: the server is not keeping up. This is not a failure,
          * it is what flow control is for. Nothing was sent (h2_write sends all or nothing), so
