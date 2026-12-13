@@ -12855,6 +12855,40 @@ static void kind_part(void) {
     g_pproto = &f_proto;
 }
 
+static void t_gso_upload_borrows_payload(void) {
+    struct conn *c = open_conn(65535);
+    int sp[2];
+    if (!c || socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sp) != 0) {
+        check(0, "GSO upload view: live flow and fake device");
+        if (c) conn_drop(c);
+        return;
+    }
+    struct tun_dev tun = { .fd = sp[0], .gso = 1, .rx_gso = 1 };
+    struct tun_dev writer = { .fd = sp[1], .gso = 1 };
+    static struct loop loop;
+    unsigned char header[TUN_HDR_LEN], payload[128];
+    memset(payload, 'q', sizeof payload);
+    if (loop_open(&loop, &tun, 0) != 0) {
+        check(0, "GSO upload view: open loop");
+        goto done;
+    }
+    memset(loop.pkt, 0x5a, sizeof loop.pkt);
+    tcp_hdr_build(header, CLI_IP, SRV_IP, CLI_PORT, SRV_PORT,
+                  1001, 1002, TCP_ACK | TCP_PSH, sizeof payload, 65535, 1);
+    check(tun_write_data(&writer, header, payload, sizeof payload, 64) == 0,
+          "GSO upload view: inject aggregate");
+    check(loop_turn(&loop, 0) == 0 && c->client_seq == 1129,
+          "GSO upload view: forwards both segments in order");
+    check(loop.pkt[TUN_HDR_LEN] == 0x5a && loop.pkt[TUN_HDR_LEN + 63] == 0x5a,
+          "GSO upload view: segment payload stays out of packet scratch");
+    free(loop.tun.rx);
+    loop_close(&loop);
+done:
+    conn_drop(c);
+    close(sp[0]);
+    close(sp[1]);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);       /* a crash or a hang keeps the checks printed so far */
     int sp[2];
@@ -12882,6 +12916,7 @@ int main(void) {
     t_window_scale();
     t_early_window();
     t_early_window_rows();
+    t_gso_upload_borrows_payload();
     t_release_last_sleep();
     t_bad_uuid();
     t_send_refused();
