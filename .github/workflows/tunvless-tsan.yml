@@ -1,0 +1,32 @@
+name: tunvless worker ThreadSanitizer
+
+on:
+  push:
+    branches: [perf/tunvless-p0-tsan]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - candidate: 219567f594cdb89c3cf09acc8bff68c32890b3ec
+            label: workers
+          - candidate: 62308575cda27e94bd06ceca332b72e2b4e1fcd4
+            label: combined
+    name: Worker handoffs (${{ matrix.label }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.candidate }}
+      - name: Run the worker fencing and connector fixture under ThreadSanitizer
+        working-directory: src/tunvless
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          make -j4 O=out-tsan SANITIZE=thread out-tsan/tests/tunnelmatch
+          TSAN_OPTIONS=halt_on_error=1 out-tsan/tests/tunnelmatch --worker-handoffs
