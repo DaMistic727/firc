@@ -1518,6 +1518,21 @@ static void t_vision_raw_half_close(int rx_first) {
     s->t.link.fd = -1; /* the fixture owns node[1], not the stub transport */
     check(conn_deadlines(c, &g_tun, g_now_ns) == 1 && !c->used, "raw Vision: reclaim the flow after both FINs");
     if (c->used) conn_drop(c);
+    if (!rx_first) {
+        struct linger linger = {0};
+        socklen_t len = sizeof linger;
+        check(getsockopt(node[1], SOL_SOCKET, SO_LINGER, &linger, &len) == 0 && !linger.l_onoff,
+              "raw Vision: complete FINs keep the node leg orderly");
+        c = conn_take();
+        c->used = c->sock = 1;
+        c->raw = DIAL_RAW_TX;
+        c->fd = node[1];
+        c->cfd = -1; /* retirement has already closed the client */
+        live_put(c);
+        conn_drop(c);
+        check(getsockopt(node[1], SOL_SOCKET, SO_LINGER, &linger, &len) == 0 && linger.l_onoff &&
+              !linger.l_linger, "raw Vision: retirement aborts an incomplete upstream leg");
+    }
     close(client[0]);
     close(node[0]);
     close(node[1]);
@@ -2643,6 +2658,7 @@ static pthread_mutex_t g_srv_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_srv[256];
 static const struct fnode *g_srv_node[256];
 static int g_srv_n;
+static void srv_reset(void);
 
 static const char *f_peer(const void *ctx) { return ((const struct fnode *)ctx)->host; }
 static void f_describe(const void *ctx, char *out, size_t n) {
@@ -7395,6 +7411,10 @@ static int g_rd_redial;
 static int g_rd_hold;
 static int g_rd_in_connect;
 
+static int rd_connect_count(void) {
+    return __atomic_load_n(&g_rd_connects, __ATOMIC_RELAXED);
+}
+
 static int rd_connect(const void *ctx, void *sess, int t) {
     (void)t;
     const struct fnode *n = ctx;
@@ -7449,7 +7469,7 @@ static void t_rotated_fd_rearm(void) {
     static struct dialer rd = { .ops = &rd_ops, .ctx = &g_fn[0], .silence_s = 20 };
     while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
     g_spare_want = 0;
-    g_rd_connects = 0;
+    __atomic_store_n(&g_rd_connects, 0, __ATOMIC_RELAXED);
     g_rd_fd_first = g_rd_fd_second = -1;
     __atomic_store_n(&g_rd_redial, 0, __ATOMIC_RELEASE);
     stack_setup(&rd);
@@ -7486,7 +7506,7 @@ static void t_rotated_fd_rearm(void) {
     check(__atomic_load_n(&g_rd_in_connect, __ATOMIC_ACQUIRE),
           "rotated fd: the connector picked up the re-dial job");
     for (int i = 0; i < 60; i++) loop_turn(&L, 1);
-    check(c->pending && c->fd < 0 && g_rd_connects == 1,
+    check(c->pending && c->fd < 0 && rd_connect_count() == 1,
           "rotated fd: conn_ready waits for the re-connect to finish, not a stale done");
 
     __atomic_store_n(&g_rd_hold, 0, __ATOMIC_RELEASE);
@@ -7496,7 +7516,7 @@ static void t_rotated_fd_rearm(void) {
     __atomic_store_n(&g_epctl_on, 0, __ATOMIC_RELEASE);
 
     int fd1 = c->fd;
-    check(g_rd_connects == 2, "rotated fd: the dialer was asked to connect a second time");
+    check(rd_connect_count() == 2, "rotated fd: the dialer was asked to connect a second time");
     check(fd0 >= 0 && fd1 == fd0, "rotated fd: the re-dial reused the same fd number");
 
     int add = 0, badmod = 0;
@@ -7574,7 +7594,7 @@ static struct dialer g_tk_dl = { .ops = &tk_ops, .ctx = &g_fn[0], .silence_s = 2
 static void tk_arm(int at) {
     while (g_conns && g_live_n) conn_drop(&g_conns[g_live[0]]);
     g_spare_want = 0;
-    g_rd_connects = 0;
+    __atomic_store_n(&g_rd_connects, 0, __ATOMIC_RELAXED);
     g_rd_fd_first = g_rd_fd_second = -1;
     __atomic_store_n(&g_rd_hold, 0, __ATOMIC_RELEASE);
     g_tk_n = 0;
@@ -7632,11 +7652,11 @@ static void tk_tun_case(int fin) {
              "a redial asked right after the dialer took X%s: ACK %u covers it, the dialer holds 150 bytes once",
              fin ? " with FIN" : "", (unsigned)want);
     check(redialed && n == 1 && last.ack == want && !(last.tcp_flags & TCP_RST) && ready && alive &&
-              g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) && g_rd_connects == 2,
+              g_tk_n == 150 && !memcmp(g_tk_log, msg, 150) && rd_connect_count() == 2,
           what);
     if (last.ack != want || g_tk_n != 150)
         fprintf(stderr, "  ack %u (want %u), dialer bytes %zu, connects %d\n", (unsigned)last.ack, (unsigned)want,
-                g_tk_n, g_rd_connects);
+                g_tk_n, rd_connect_count());
     if (fin && alive) {
         g_now_ns = now_ns();
         int gone = conn_deadlines(c, &g_tun, g_now_ns);
@@ -7673,9 +7693,9 @@ static void t_early_bytes_at_trial_deadline_are_taken_once(void) {
     int redialed = c->pending && g_tk_fired && g_tk_n == 100;
     int second = tk_ready(c);
     check(held && first && redialed && second && conn_find(&k) == c && !c->early && g_tk_n == 100 &&
-              !memcmp(g_tk_log, msg, 100) && g_rd_connects == 2,
+              !memcmp(g_tk_log, msg, 100) && rd_connect_count() == 2,
           "early data the dialer took before asking a redial is not sent again after it");
-    if (g_tk_n != 100) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (g_tk_n != 100) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, rd_connect_count());
     while (g_live_n) conn_drop(&g_conns[g_live[0]]);
     stack_setup(&g_dial);
     dev_drain(NULL);
@@ -7700,7 +7720,7 @@ static void t_taken_datagrams_go_once_and_a_fresh_one_keeps_the_flow(void) {
     check(first && redialed && second && conn_find(&k) == c && !c->early && g_tk_n == 6 &&
               !memcmp(g_tk_log, ping, 6),
           "a held datagram the dialer took before asking a redial is not sent again after it");
-    if (g_tk_n != 6) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (g_tk_n != 6) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, rd_connect_count());
     g_tk_n = 0;
     g_tk_sends = 0;
     g_tk_at = 1;
@@ -7892,8 +7912,7 @@ static void t_a_deferred_session_takes_bytes_before_its_socket(void) {
     dev_drain(NULL);
 }
 
-static int stack_part(void) {
-    signal(SIGPIPE, SIG_IGN);
+static int fake_listener_open(void) {
     for (int i = 0; i < FN_N; i++) {
         snprintf(g_fn[i].name, sizeof g_fn[i].name, "n%d", i);
         snprintf(g_fn[i].host, sizeof g_fn[i].host, "h%d", i);
@@ -7906,6 +7925,12 @@ static int stack_part(void) {
     if (g_lfd < 0 || bind(g_lfd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(g_lfd, 64) != 0 ||
         getsockname(g_lfd, (struct sockaddr *)&sa, &sl) != 0) return 2;
     g_lport = ntohs(sa.sin_port);
+    return 0;
+}
+
+static int stack_part(void) {
+    signal(SIGPIPE, SIG_IGN);
+    if (fake_listener_open() != 0) return 2;
     dev_drain(NULL);
     t_stack_abort();
     t_stack_clean_close_then_rst();
@@ -8581,12 +8606,12 @@ static void t_post_hello_bytes_at_trial_deadline_are_taken_once_on_a_socket(void
     int sent = c && send(fd, msg, 100, MSG_NOSIGNAL) == 100;
     for (int i = 0; sent && i < 200 && g_tk_n < 100; i++) loop_turn(&g_L, 10);
     sent = sent && g_tk_n == 100 && send(fd, msg + 100, 50, MSG_NOSIGNAL) == 50;
-    for (int i = 0; sent && i < 300 && !(g_tk_fired && g_rd_connects == 2 && !c->pending); i++) loop_turn(&g_L, 10);
+    for (int i = 0; sent && i < 300 && !(g_tk_fired && rd_connect_count() == 2 && !c->pending); i++) loop_turn(&g_L, 10);
     spin(5);
-    check(sent && g_tk_fired && g_rd_connects == 2 && k_conn_of(fd) == c && !c->pending && k_seen(fd) == 'W' &&
+    check(sent && g_tk_fired && rd_connect_count() == 2 && k_conn_of(fd) == c && !c->pending && k_seen(fd) == 'W' &&
               g_tk_n == 150 && !memcmp(g_tk_log, msg, 150),
           "a socket: a redial asked right after the dialer took X keeps the client, 150 bytes once");
-    if (g_tk_n != 150) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, g_rd_connects);
+    if (g_tk_n != 150) fprintf(stderr, "  dialer bytes %zu, connects %d\n", g_tk_n, rd_connect_count());
     if (fd >= 0) close(fd);
     k_reset();
     stack_setup(&g_dial);
@@ -9176,6 +9201,284 @@ static void t_k_two_loops(void) {
               __atomic_load_n(&g_w1_most, __ATOMIC_ACQUIRE) == 0,
           "two loops: only the listener's loop opens a parked socket, once");
     if (fd >= 0) close(fd);
+}
+
+struct tcp_fixture {
+    pthread_barrier_t step;
+    int stop, report, started, live, upstream, pause_close;
+    uint32_t dst;
+};
+
+static int g_tcp_fixture_hold, g_tcp_fixture_dialed, g_tcp_fixture_stale;
+static __thread struct tcp_fixture *g_tcp_fixture;
+
+static int tcp_fixture_connect(const void *ctx, void *sess, int timeout) {
+    if (__atomic_load_n(&g_tcp_fixture_hold, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_tcp_fixture_dialed, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_tcp_fixture_hold, __ATOMIC_ACQUIRE)) usleep(1000);
+    }
+    return f_connect(ctx, sess, timeout);
+}
+
+static int tcp_fixture_stale(const void *ctx, const void *sess) {
+    (void)ctx;
+    (void)sess;
+    return g_tcp_fixture_stale;
+}
+
+static void tcp_fixture_close(void *sess) {
+    struct tcp_fixture *f = g_tcp_fixture;
+    if (f && f->pause_close) {
+        f->pause_close = 0;
+        pthread_barrier_wait(&f->step);
+        pthread_barrier_wait(&f->step);
+    }
+    f_close(sess);
+}
+
+static void *tcp_test_turns(void *arg) {
+    struct tcp_fixture *f = arg;
+    struct loop L;
+    struct tun_dev tun = { .fd = -1 };
+    worker_init(1);
+    g_tcp_fixture = f;
+    g_slot_count = g_tcp_cap;
+    f->started = conn_table_init() == 0 && loop_open(&L, &tun, 0) == 0;
+    L.tcp = &g_tcp_lanes[0];
+    tcp_worker_ready(L.tcp, f->started ? L.efd : -1);
+    for (;;) {
+        pthread_barrier_wait(&f->step);
+        if (f->stop) break;
+        if (f->started) {
+            if (f->report) g_kb.at = now_ns() - KB_PERIOD_NS;
+            loop_turn(&L, 0);
+            f->live = g_live_n;
+            f->upstream = -1;
+            if (g_live_n) {
+                struct conn *c = &g_conns[g_live[0]];
+                f->dst = c->key.dst.v4;
+                if (!c->pending) f->upstream = pm_srv_of(c);
+            }
+        }
+        pthread_barrier_wait(&f->step);
+    }
+    if (f->started) {
+        tcp_retire(L.tcp, 0);
+        if (connq_release(g_conns) == 0) {
+            while (g_live_n) conn_drop(&g_conns[g_live[0]]);
+            conn_table_free();
+        } else {
+            L.efd = -1;
+        }
+        loop_close(&L);
+    }
+    return NULL;
+}
+
+static void tcp_step(struct tcp_fixture *f) {
+    pthread_barrier_wait(&f->step);
+    pthread_barrier_wait(&f->step);
+}
+
+/* Deliberately pause the receiving loop between handoff and a close command. */
+static void t_k_worker_handoffs(void) {
+    k_fake();
+    static struct dialer_ops ops;
+    static struct dialer dial = { .ops = &ops, .ctx = &g_fn[0], .silence_s = 20 };
+    ops = f_ops;
+    ops.close = tcp_fixture_close;
+    ops.connect = tcp_fixture_connect;
+    ops.stale = tcp_fixture_stale;
+    stack_setup(&dial);
+    struct tcp_fixture f = { .upstream = -1 };
+    if (pthread_barrier_init(&f.step, NULL, 2) != 0) {
+        check(0, "fixture: TCP worker barrier");
+        return;
+    }
+    g_tcp_n = 2;
+    g_tcp_cap = 8;
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, tcp_test_turns, &f) != 0) {
+        check(0, "fixture: TCP worker thread");
+        g_tcp_n = 1;
+        pthread_barrier_destroy(&f.step);
+        return;
+    }
+    tcp_listener_ready(g_L.efd);
+    check(f.started && g_tcp_lanes[0].running, "fixture: TCP-only worker attached to its wakeup fd");
+
+    int local = k_dial(ip4(10, 7, 0, 1), 443, 1);
+    check(k_ready(local, 100) != NULL, "kernel TCP workers: the first redirected flow stays on the listener");
+    int remote = k_dial(FAKE(201), 443, 1);
+    spin(1);
+    int parked = g_park_n;
+    k_cmd("198.18.0.201 10.77.0.1\n\n", 0);
+    spin(1);
+    check(parked == 1 && g_park_n == 0 && !k_conn_of(remote) && g_tcp_lanes[0].n == 1,
+          "  a FakeIP answer hands a socket to the other owner before allocating it");
+    for (int i = 0; i < 100 && f.upstream < 0; i++) {
+        tcp_step(&f);
+        if (f.upstream < 0) usleep(1000);
+    }
+    check(f.live == 1 && f.dst == ip4(10, 77, 0, 1) && f.upstream >= 0,
+          "  the worker owns the flow and dials the resolved address");
+
+    char out[4096], buf[8];
+    uint64_t rx, tx;
+    int n;
+    g_kb.sent_rx = g_kb.rx;
+    g_kb.sent_tx = g_kb.tx;
+    ssize_t up = remote >= 0 ? send(remote, "up", 2, MSG_NOSIGNAL) : -1;
+    ssize_t down = f.upstream >= 0 ? send(f.upstream, "down", 4, MSG_NOSIGNAL) : -1;
+    f.report = 1;
+    for (int i = 0; i < 10; i++) {
+        tcp_step(&f);
+        if (k_seen(remote) == 'D') break;
+        usleep(1000);
+    }
+    g_kb.at = now_ns() - KB_PERIOD_NS;
+    out_start();
+    loop_turn(&g_L, 0);
+    out_end(out, sizeof out);
+    kb_sum(out, &rx, &tx, &n);
+    check(up == 2 && down == 4 && n == 1 && rx == 4 && tx == 2 &&
+              recv(remote, buf, sizeof buf, MSG_DONTWAIT) == 4 && !memcmp(buf, "down", 4),
+          "  the listener reports the worker's upload and download bytes once");
+
+    g_tcp_cursor = 1;
+    int queued = k_dial(ip4(10, 7, 0, 2), 443, 1);
+    int missed = k_dial(FAKE(202), 443, 1);
+    spin(1);
+    check(g_tcp_lanes[0].n == 1 && g_park_n == 1, "fixture: one queued and one parked socket");
+
+    k_cmd("10.7.0.0/16\n198.18.0.201/32\n198.18.0.202/32\n\n", 1);
+    k_cmd("\n", 1);
+    out_start();
+    spin(1);
+    out_end(out, sizeof out);
+    check(g_L.lst_paused && k_seen(local) == 'R' && !strstr(out, "\"type\":\"close\""),
+          "  the close pauses dispatch and waits for the worker before acknowledging");
+
+    out_start();
+    tcp_step(&f);
+    spin(1);
+    out_end(out, sizeof out);
+    const char *four = strstr(out, "{\"type\":\"close\",\"count\":4}");
+    check(!g_L.lst_paused && g_park_n == 0 && f.live == 0 &&
+              k_seen(remote) == 'R' && k_seen(queued) == 'R' && k_seen(missed) == 'R' &&
+              count_of(out, "\"type\":\"close\"") == 2 && four &&
+              strstr(four, "{\"type\":\"close\",\"count\":0}"),
+          "  close acknowledges parked, queued and live sockets once, in command order");
+
+    g_tcp_cursor = 1;
+    int waiting = k_dial(ip4(10, 7, 0, 7), 443, 1);
+    k_cmd("10.7.0.7/32\n\n", 1);
+    struct pollfd ready[] = {{g_lst_fd, POLLIN, 0}, {g_L.ctl, POLLIN, 0}};
+    check(waiting >= 0 && poll(ready, 2, 0) == 2 &&
+              (ready[0].revents & POLLIN) && (ready[1].revents & POLLIN),
+          "fixture: a redirected client and its matching close are ready in the same turn");
+    out_start();
+    spin(1);
+    out_end(out, sizeof out);
+    check(g_L.lst_paused && g_tcp_lanes[0].n == 1 && !strstr(out, "\"type\":\"close\""),
+          "  a ready listener hands off the client before starting the close fence");
+    out_start();
+    tcp_step(&f);
+    spin(1);
+    out_end(out, sizeof out);
+    check(!g_L.lst_paused && !g_tcp_lanes[0].n && !f.live && k_seen(waiting) == 'R' &&
+              count_of(out, "\"type\":\"close\"") == 1 && strstr(out, "{\"type\":\"close\",\"count\":1}"),
+          "  the close fence resets the co-ready client before acknowledging it");
+    if (waiting >= 0) close(waiting);
+
+    __atomic_store_n(&g_tcp_fixture_hold, 1, __ATOMIC_RELEASE);
+    g_tcp_cursor = 1;
+    int dialing = k_dial(ip4(10, 7, 0, 3), 443, 1);
+    spin(1);
+    tcp_step(&f);
+    for (int i = 0; i < 100 && !__atomic_load_n(&g_tcp_fixture_dialed, __ATOMIC_ACQUIRE); i++) usleep(1000);
+    check(f.live == 1 && f.upstream < 0 && __atomic_load_n(&g_tcp_fixture_dialed, __ATOMIC_ACQUIRE),
+          "fixture: the worker's session is with a connector");
+    k_cmd("10.7.0.0/16\n\n", 1);
+    k_cmd("10.7.0.0/16\n\n", 1);
+    out_start();
+    for (int i = 0; i < 3; i++) {
+        spin(1);
+        tcp_step(&f);
+    }
+    out_end(out, sizeof out);
+    const char *one = strstr(out, "{\"type\":\"close\",\"count\":1}");
+    check(f.live == 1 && k_seen(dialing) == 'W' && count_of(out, "\"type\":\"close\"") == 2 && one &&
+              strstr(one, "{\"type\":\"close\",\"count\":0}"),
+          "  overlapping closes count a pending session once and leave it with the connector");
+    __atomic_store_n(&g_tcp_fixture_hold, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < 100 && f.live; i++) {
+        tcp_step(&f);
+        if (f.live) usleep(1000);
+    }
+    check(!f.live && k_seen(dialing) == 'R', "  completion wakes the owner and resets the fenced client");
+
+    g_tcp_cursor = 1;
+    int stale = k_dial(ip4(10, 7, 0, 4), 443, 1);
+    spin(1);
+    for (int i = 0; i < 100 && f.upstream < 0; i++) {
+        tcp_step(&f);
+        if (f.upstream < 0) usleep(1000);
+    }
+    check(f.upstream >= 0, "fixture: an established flow on the auxiliary loop");
+    g_tcp_fixture_stale = 1;
+    stack_nodes_changed();
+    tcp_step(&f);
+    check(!f.live && k_seen(stale) == 'R', "  the auxiliary observes a failover epoch");
+    g_tcp_fixture_stale = 0;
+
+    g_tcp_cursor = 1;
+    int leaving = k_dial(ip4(10, 7, 0, 5), 443, 1);
+    spin(1);
+    for (int i = 0; i < 100 && f.upstream < 0; i++) {
+        tcp_step(&f);
+        if (f.upstream < 0) usleep(1000);
+    }
+    int leaving_upstream = f.upstream;
+    g_tcp_cursor = 1;
+    int retiring = k_dial(ip4(10, 7, 0, 6), 443, 1);
+    spin(1);
+    int paused = f.live == 1 && leaving_upstream >= 0;
+    check(paused, "fixture: a retiring owner has an established upstream session");
+    f.pause_close = paused;
+    f.stop = 1;
+    pthread_barrier_wait(&f.step);
+    int fallback = -1;
+    if (paused) {
+        pthread_barrier_wait(&f.step);
+        g_tcp_cursor = 1;
+        fallback = k_dial(ip4(10, 8, 0, 1), 443, 1);
+        check(k_ready(fallback, 100) != NULL, "  dispatch skips the retiring worker");
+        k_cmd("10.7.0.0/16\n\n", 1);
+        out_start();
+        spin(1);
+        out_end(out, sizeof out);
+        check(g_L.lst_paused && k_seen(retiring) == 'R' && k_seen(leaving) == 'R' &&
+                  k_seen(leaving_upstream) == 'W' && !strstr(out, "\"type\":\"close\""),
+              "  a close started during retirement waits for the upstream session to close");
+        pthread_barrier_wait(&f.step);
+    }
+    pthread_join(tid, NULL);
+    pthread_barrier_destroy(&f.step);
+    out_start();
+    spin(1);
+    out_end(out, sizeof out);
+    check(!g_L.lst_paused && k_seen(leaving_upstream) == 'F' && !g_tcp_lanes[0].running &&
+              count_of(out, "\"type\":\"close\"") == 1 && strstr(out, "{\"type\":\"close\",\"count\":0}"),
+          "  retirement completes the fence without counting sockets that were already reset");
+
+    int clients[] = { local, remote, queued, missed, dialing, stale, leaving, retiring, fallback };
+    for (size_t i = 0; i < sizeof clients / sizeof clients[0]; i++)
+        if (clients[i] >= 0) close(clients[i]);
+    g_tcp_n = 1;
+    g_tcp_main_efd = -1;
+    k_reset();
+    srv_reset();
 }
 
 /* Catches a client error during the ring flush left to idle eviction instead of a reset. */
@@ -11880,7 +12183,7 @@ static void t_ktcp_v4_real_unchanged(void) {
     k_reset();
 }
 
-static void sock_part(void) {
+static void sock_part(int workers_only) {
     int fl = fcntl(g_tun.fd, F_GETFL, 0);
     fcntl(g_tun.fd, F_SETFL, fl | O_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
@@ -11914,6 +12217,12 @@ static void sock_part(void) {
     g_kport = stack_tcp_port();
     g_park_room = PARK_ROOM_MAX;
     check(g_kport > 0 && g_L.ctl >= 0 && g_L.ibw >= 0, "fixture: the listener, the map and the inbounds wakes are in the loop");
+
+    if (workers_only) {
+        t_k_worker_handoffs();
+        k_reset();
+        return;
+    }
 
     int a = -1, b = -1;
     t_k_direct();
@@ -11949,6 +12258,7 @@ static void sock_part(void) {
     t_ktcp_v6_real_without_v6_node_is_refused();
     t_ktcp_v4_real_unchanged();
     t_k_two_loops();
+    t_k_worker_handoffs();
     t_k_flush_error();
     t_k_prefixes();
     mux_part();
@@ -12994,7 +13304,7 @@ static void kind_part(void) {
     g_pproto = &f_proto;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);       /* a crash or a hang keeps the checks printed so far */
     int sp[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) != 0 || pipe(g_sess_pipe) != 0) return 2;
@@ -13011,6 +13321,15 @@ int main(void) {
     if (conn_table_init() != 0) return 2;
     g_now_ns = now_ns();
     g_now_s = (time_t)(g_now_ns / 1000000000ull);
+
+    if (argc == 2 && !strcmp(argv[1], "--worker-handoffs")) {
+        if (fake_listener_open() != 0) {
+            check(0, "fixture: loopback listener failed");
+            return g_fail;
+        }
+        sock_part(1);
+        return g_fail;
+    }
 
     t_no_connectors();
     t_v4_and_v6_keys_differ();
@@ -13094,7 +13413,7 @@ int main(void) {
     t_ipid_exact();
     t_worker_ids();
     if (stack_part() != 0) check(0, "fixture: loopback listener failed");
-    sock_part();
+    sock_part(0);
     kind_part();
 
     printf(g_fail ? "\ntunnelmatch: FAIL\n" : "\nall checks passed\n");
