@@ -1,119 +1,48 @@
-name: tunvless queue counters for all variants
+name: tunvless final Vision and worker cross-builds
 
 on:
   push:
-    branches: [perf/tunvless-p0-queue-profile-final]
+    branches: [perf/tunvless-vision-workers-cross]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
-  DUPLEX: cb23b1e4f0db0d9d43293cc17cb341b808731011
-  READY: bba307927529173e2fc158f225ebe32e8262548e
-  IDENTITY: 27f3f1a2675939a3c015decaf74d2b95568780cd
+  COMBINED: e31e015e29b42c4545530e53db8a8317c8471e62
 
 jobs:
-  linux:
-    name: A/B on ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+  cross:
+    name: Cross build combined (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            arch: x86-64
-            asset: Xray-linux-64.zip
-            sha: b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
-          - runner: ubuntu-24.04-arm
-            arch: aarch64
-            asset: Xray-linux-arm64-v8a.zip
-            sha: 64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
+          - arch: aarch64
+            libc: arm64
+          - arch: mipsel
+            libc: mipsel
+          - arch: mips
+            libc: mips
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-
-      - name: Install Linux test tooling
+      - name: Install cross compiler and emulator
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iperf3 ethtool
-          sudo modprobe sch_netem
-
-      - name: Fetch and verify Xray
+          sudo apt-get install -y --no-install-recommends gcc-${{ matrix.arch }}-linux-gnu \
+            libc6-dev-${{ matrix.libc }}-cross qemu-user
+      - name: Build and verify combined tunvless
         env:
-          ASSET: ${{ matrix.asset }}
-          SHA256: ${{ matrix.sha }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          curl -fsSL --retry 3 "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/$ASSET" -o "$ASSET"
-          printf '%s  %s\n' "$SHA256" "$ASSET" | sha256sum -c
-          unzip -o "$ASSET" xray
-
-      - name: Build original upstream and the candidate
-        shell: bash
-        run: |
-          python3 -m unittest discover -s src/tunvless/tests/bench -v
+          git checkout --detach "$COMBINED"
           make -C src/tunvless fetch
-          mkdir results
-          for label in UPSTREAM DUPLEX IDENTITY READY; do
-            sha=${!label}
-            git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
-            source="$RUNNER_TEMP/$label/src/tunvless"
-            ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
-            make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror
-            printf '%s %s\n' "$label" "$sha" >> results/variants.txt
-            sha256sum "$source/out/tunvless" >> results/variants.txt
-          done
-
-      - name: Instrument disposable worktrees and collect counts under loss
-        if: always()
-        shell: bash
-        run: |
-          bench="$GITHUB_WORKSPACE/src/tunvless/tests/bench"
-          object="$RUNNER_TEMP/queue-io.o"
-          cc -O2 -Wall -Wextra -Werror -c "$bench/queue-io.c" -o "$object"
-          hooks="$object -Wl,--wrap=send,--wrap=sendmsg,--wrap=write,--wrap=epoll_wait,--wrap=_exit"
-          for label in UPSTREAM DUPLEX IDENTITY READY; do
-            source="$RUNNER_TEMP/$label/src/tunvless"
-            if [ "$label" != UPSTREAM ]; then
-              case "$label" in
-                DUPLEX) python3 "$bench/instrument-queue.py" "$source" DUPLEX ;;
-                *) python3 "$bench/instrument-queue.py" "$source" IDENTITY ;;
-              esac
-            fi
-            rm "$source/out/tunvless"
-            make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror LDFLAGS="$hooks"
-            printf '%s %s\n' "$label" "$(git -C "$source" rev-parse HEAD)" >> results/instrumented.txt
-            sha256sum "$source/out/tunvless" >> results/instrumented.txt
-          done
-          sudo python3 "$bench/reality.py" \
-            --build "upstream=$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless" \
-            --build "duplex-fix=$RUNNER_TEMP/DUPLEX/src/tunvless/out/tunvless" \
-            --build "lazy-queue=$RUNNER_TEMP/IDENTITY/src/tunvless/out/tunvless" \
-            --build "lazy-ready=$RUNNER_TEMP/READY/src/tunvless/out/tunvless" \
-            --routing kernel --flow vision --workload https --direction duplex \
-            --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
-            --xray ./xray --timeout 90 --keep-going \
-            --streams 4 --mib 12 --repeat 1 --profile loss --output results/diagnostic
-          sudo find results/diagnostic -type f -name tun.log -exec grep -H '^QUEUE_AUDIT ' {} + \
-            | tee results/queue-counters.txt
-          test "$(wc -l < results/queue-counters.txt)" -eq 4
-
-      - name: Make lab logs available to the artifact collector
-        if: always()
-        run: |
-          if [ -d results ]; then
-            sudo find results -type d -exec chmod a+rx {} +
-          fi
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: production-ab-${{ matrix.arch }}
-          path: |
-            results/**/*.jsonl
-            results/**/metadata.json
-            results/**/*.log
-            results/**/*.txt
+          make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror \
+            CC="$ARCH-linux-gnu-gcc" AR="$ARCH-linux-gnu-ar" all
+          file src/tunvless/out/tunvless
+          sh src/tunvless/tests/tlssize.sh src/tunvless/out/tunvless "$ARCH-linux-gnu-readelf"
+          "qemu-$ARCH" -L "/usr/$ARCH-linux-gnu" src/tunvless/out/tunvless --version
