@@ -2,7 +2,7 @@ name: tunvless candidate checks
 
 on:
   push:
-    branches: [perf/tunvless-candidate-check]
+    branches: [perf/tunvless-p0-native-retry]
   workflow_dispatch:
 
 permissions:
@@ -15,21 +15,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        candidate:
-          - 8189567dcf7c7fd6cbf65bd111254285abd28cc3
-          - c413013bb8016b91ae55b06c432d96f13b2b369b
-          - 2b67d7a76731c9f79bd0c7eca8ef49f09cd0eac5
-          - cb23b1e4f0db0d9d43293cc17cb341b808731011
         include:
-          - candidate: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
-            label: vision
-          - candidate: c413013bb8016b91ae55b06c432d96f13b2b369b
-            label: workers
-          - candidate: 2b67d7a76731c9f79bd0c7eca8ef49f09cd0eac5
+          - runner: ubuntu-24.04
+            candidate: 2b67d7a76731c9f79bd0c7eca8ef49f09cd0eac5
             label: combined
-          - candidate: cb23b1e4f0db0d9d43293cc17cb341b808731011
-            label: duplex
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -38,8 +27,9 @@ jobs:
 
       - name: Install Linux test tooling
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables bc wget python3 python3-cryptography iproute2
+          options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${options[@]}" -o Acquire::Retries=3 update
+          sudo apt-get "${options[@]}" -y --no-install-recommends nftables bc wget python3 python3-cryptography iproute2
 
       - name: Run tunvless unit tests
         run: make -C src/tunvless -j4 unit-test
