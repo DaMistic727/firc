@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window]
+        options: [tcp, udp, queue, short, window, desync]
         default: tcp
       routing:
         type: choice
@@ -92,7 +92,16 @@ jobs:
             common+=(--build "p0-queue=$RUNNER_TEMP/QUEUE_BASE/src/tunvless/out/tunvless")
           fi
           bench=(sudo python3 src/tunvless/tests/bench/reality.py "${common[@]}")
-          if [[ "$WORKLOAD" == udp ]]; then
+          if [[ "$WORKLOAD" == desync ]]; then
+            result=0
+            for label in UPSTREAM CANDIDATE; do
+              source="$RUNNER_TEMP/$label/src/tunvless"
+              make -C "$source" -j2 CFLAGS_EXTRA=-Werror out/tests/dsymempre
+              (cd "$source" && sudo env TUNVLESS=out/tunvless DSYMEMPRE=out/tests/dsymempre sh tests/desync-dial.sh) \
+                2>&1 | tee "results/desync-$label.log" || result=1
+            done
+            exit "$result"
+          elif [[ "$WORKLOAD" == udp ]]; then
             "${bench[@]}" --workload iperf --iperf-udp-rate 20M --iperf-duplex split \
               --flow encrypted vision --direction download duplex --duration 6 --latency-samples 10 \
               --streams 1 4 --repeat 3 --syscalls --profile clean loss --output results/udp
