@@ -17,18 +17,18 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
         candidate:
-          - 18b75a3a1de6b30c11615a9464b43396109936fa
+          - a4de674c4ca0ae1f5ddb01f6d419133692cbb01c
           - db0241c4650e93c757f1a32c671352b43df914f0
-          - 41acd7a43255dd8ffdcd52156c16a5b3cc76a3cc
-          - c6a245916053922026e5f1bc49bbb14e21e348f5
+          - 37b5e3f0579fe60cb26e6e24503a3eda21965bae
+          - 84643a46336d4eb4c2e769c2a03b848acccf84f3
         include:
-          - candidate: 18b75a3a1de6b30c11615a9464b43396109936fa
+          - candidate: a4de674c4ca0ae1f5ddb01f6d419133692cbb01c
             label: vision
           - candidate: db0241c4650e93c757f1a32c671352b43df914f0
             label: workers
-          - candidate: 41acd7a43255dd8ffdcd52156c16a5b3cc76a3cc
+          - candidate: 37b5e3f0579fe60cb26e6e24503a3eda21965bae
             label: combined
-          - candidate: c6a245916053922026e5f1bc49bbb14e21e348f5
+          - candidate: 84643a46336d4eb4c2e769c2a03b848acccf84f3
             label: duplex
     timeout-minutes: 30
     steps:
