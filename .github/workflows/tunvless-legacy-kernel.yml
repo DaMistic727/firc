@@ -30,7 +30,7 @@ jobs:
             package: linux/linux-image-3.16.0-11-amd64_3.16.84-1_amd64.deb
             sha256: 53caa497afc8d2046ae89c22973ccfde6014f9dd15b1cb0563edbb9ff9f045a7
     env:
-      CANDIDATE: ${{ inputs.candidate_sha || '417ad2931ec3d0666bbe0029b0d07c2880610040' }}
+      CANDIDATE: ${{ inputs.candidate_sha || '2b67d7a76731c9f79bd0c7eca8ef49f09cd0eac5' }}
       KERNEL_RELEASE: ${{ matrix.release }}
       KERNEL_PACKAGE: ${{ matrix.package }}
       KERNEL_SHA256: ${{ matrix.sha256 }}
