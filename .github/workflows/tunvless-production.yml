@@ -1,9 +1,12 @@
 name: tunvless production A/B lab
 
 on:
-  push:
-    branches: [perf/tunvless-production-lab]
   workflow_dispatch:
+    inputs:
+      clean_one_stream_only:
+        description: Repeat the one-stream clean A/B
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,6 +91,12 @@ jobs:
           )
           common=(--routing kernel --flow vision --workload https --direction duplex
                   --cgroup-root /sys/fs/cgroup --xray ./xray --timeout 90 --keep-going)
+          if [ "${{ inputs.clean_one_stream_only }}" = true ]; then
+            sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
+              --streams 1 --mib 32 --repeat 3 --latency-samples 20 --profile clean \
+              --output results/clean
+            exit
+          fi
           result=0
           sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
             --streams 1 4 16 --mib 32 --repeat 3 --latency-samples 20 --profile clean \

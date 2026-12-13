@@ -350,6 +350,8 @@ table ip bench {{
         opts = ["--output", str(output or "/dev/null")]
         if direction == "upload":
             opts += ["--upload-file", str(upload)]
+            if rate:
+                opts += ["--header", "Expect: 100-continue"]
         if rate:
             opts += ["--limit-rate", rate]
         report = in_ns(self.client, "curl", "--silent", "--show-error", "--fail", "--noproxy", "*",
@@ -439,8 +441,16 @@ table ip bench {{
             # Force distinct application writes after the direct handoff.
             # Timing runs use unpaced connections on a fresh process.
             self.https_bulk("duplex", streams, folder, self.check_body, rate="4m")
+            patterns = self.args.require_log.get(label, [])
             trace = log.read_text()
-            for pattern in self.args.require_log.get(label, []):
+            # A burst can leave no payload after the direct handoff. Try fresh
+            # probe streams if the first transfer completed without a marker.
+            for _ in range(2):
+                if all(pattern.search(trace) for pattern in patterns):
+                    break
+                self.https_bulk("duplex", streams, folder, self.check_body, rate="4m")
+                trace = log.read_text()
+            for pattern in patterns:
                 if not pattern.search(trace):
                     raise RuntimeError(f"{label} lacks activation evidence {pattern.pattern!r} in {log}")
             observed = {side: f"{side} switched to direct copy" in trace
