@@ -9,8 +9,11 @@ from statistics import median
 DIMENSIONS = ("layout", "routing", "flow", "workers", "profile", "workload", "direction", "streams", "idle")
 METRICS = ("download_mbps", "upload_mbps", "cpu_seconds_per_gib", "requests_per_s",
            "cpu_ms_per_request", "peak_rss_kib",
+           "host_busy_s_per_gib", "host_softirq_s_per_gib",
            "process_system_s", "host_system_s", "host_softirq_s", "client_tcp_retransmits",
            "server_tcp_retransmits", "p50_ms", "p95_ms", "p99_ms")
+NORMALIZED = {"host_busy_s_per_gib": "host_busy_s", "host_softirq_s_per_gib": "host_softirq_s",
+              "syscalls_per_gib": "syscall_count"}
 
 
 def groups(rows):
@@ -25,9 +28,20 @@ def groups(rows):
     return result
 
 
+def metric_value(row, field):
+    if field in NORMALIZED:
+        n = row.get("upload_bytes", 0) + row.get("download_bytes", 0)
+        value = row.get(NORMALIZED[field])
+        if n and value is not None and row["workload"] != "short":
+            return value * 1024**3 / n
+        return None
+    if field.endswith("_ms"):
+        return (row.get("latency") or {}).get(field)
+    return row.get(field)
+
+
 def estimate(rows, field):
-    values = [(row.get("latency") or {}).get(field) if field.endswith("_ms") else row.get(field)
-              for row in rows]
+    values = [metric_value(row, field) for row in rows]
     values = [value for value in values if value is not None]
     return median(values) if values else None
 
@@ -69,7 +83,9 @@ def main():
     if traced_runs:
         print("\nSeparate strace runs, median syscall count\n")
         for key, rows in traced_runs:
-            print(f"- {'/'.join(map(str, key[:-1]))} (n={len(rows)}): {show(estimate(rows, 'syscall_count'))}")
+            total = show(estimate(rows, "syscall_count"))
+            normalized = show(estimate(rows, "syscalls_per_gib"))
+            print(f"- {'/'.join(map(str, key[:-1]))} (n={len(rows)}): {total}, {normalized} per GiB")
 
 
 if __name__ == "__main__":
