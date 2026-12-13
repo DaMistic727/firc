@@ -1,8 +1,8 @@
-name: tunvless production A/B lab
+name: tunvless queued-write wakeup A/B
 
 on:
   push:
-    branches: [perf/tunvless-p0-final-audit]
+    branches: [perf/tunvless-p0-wakeup-lab]
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
 env:
   UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
   DUPLEX: 5eafb4eb54a2878a8359cf216aff22c51f3bbb08
-  CANDIDATE: 417ad2931ec3d0666bbe0029b0d07c2880610040
+  WAKEUP: 17b10b8726b080f0cc997b209d9e6ff3fa5d2557
 
 jobs:
   linux:
@@ -56,7 +56,7 @@ jobs:
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           make -C src/tunvless fetch
           mkdir results
-          for label in UPSTREAM DUPLEX CANDIDATE; do
+          for label in UPSTREAM DUPLEX WAKEUP; do
             sha=${!label}
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
@@ -66,34 +66,25 @@ jobs:
             sha256sum "$source/out/tunvless" >> results/variants.txt
           done
 
-      - name: Measure worker scaling, Vision and dormant overhead
+      - name: Test the wakeup candidate
+        working-directory: ${{ runner.temp }}/WAKEUP/src/tunvless
+        run: |
+          make -j4 out/tests/tunnelmatch out/tests/xconnmatch
+          out/tests/tunnelmatch
+          out/tests/xconnmatch
+
+      - name: Measure blocked-write scheduling under loss
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          upstream="$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless"
-          binary="$RUNNER_TEMP/CANDIDATE/src/tunvless/out/tunvless"
-          duplex="$RUNNER_TEMP/DUPLEX/src/tunvless/out/tunvless"
-          args=(--build "upstream=$upstream" --build "duplex-fix=$duplex")
-          for workers in 1 2 3 4; do
-            for splice in 0 1; do
-              label="workers-${workers}-splice-${splice}"
-              args+=(--build "$label=$binary"
-                --build-env "$label:STEER_VISION_SPLICE=$splice"
-                --build-env "$label:STEER_KERNEL_TCP_WORKERS=$workers"
-                --build-env "$label:STEER_VISION_SPLICE_STATS=1")
-              if [ "$workers" -gt 1 ]; then
-                args+=(--require-log "$label=kernel TCP workers: $workers")
-              fi
-            done
-          done
-          common=(--routing kernel --flow vision --workload https --direction duplex
-                  --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup
-                  --xray ./xray --timeout 90 --keep-going)
-          result=0
-          sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
-            --streams 4 16 --mib 32 --repeat 3 --profile clean --output results/clean || result=1
-          sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
-            --streams 4 --mib 8 --repeat 3 --profile loss --output results/loss || result=1
-          exit "$result"
+          sudo python3 src/tunvless/tests/bench/reality.py \
+            --build "upstream=$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless" \
+            --build "duplex-fix=$RUNNER_TEMP/DUPLEX/src/tunvless/out/tunvless" \
+            --build "wakeup=$RUNNER_TEMP/WAKEUP/src/tunvless/out/tunvless" \
+            --routing kernel --flow vision --workload https --direction duplex \
+            --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
+            --xray ./xray --timeout 90 --keep-going \
+            --streams 4 --mib 8 --repeat 3 --profile loss --output results/loss
 
       - name: Make lab logs available to the artifact collector
         if: always()
