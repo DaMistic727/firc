@@ -234,7 +234,8 @@ static uint16_t seg_tcp_csum(const unsigned char *ip4, const unsigned char *th, 
  * by the OFFSET IN THE PAYLOAD, the IP id grows by one per segment, FIN and PSH go ONLY to the last
  * segment, and both checksums are recomputed. FIN on every segment would close the connection on
  * the first piece. */
-static ssize_t seg_emit(struct tun_dev *d, unsigned char *buf, size_t cap) {
+static ssize_t seg_emit(struct tun_dev *d, unsigned char *buf, size_t cap,
+                        const unsigned char **payload) {
     size_t i = (size_t)d->seg_i;
     d->seg_i++;
     size_t off = i * d->seg_gso;
@@ -245,23 +246,26 @@ static ssize_t seg_emit(struct tun_dev *d, unsigned char *buf, size_t cap) {
     if (n > cap) { d->rx_dropped++; return 0; }
     unsigned char *pkt = d->rx + VNET_HDR_LEN;
     memcpy(buf, pkt, d->seg_hdr);
-    memcpy(buf + d->seg_hdr, pkt + d->seg_hdr + off, end - off);
-
     buf[2] = (unsigned char)(n >> 8);
     buf[3] = (unsigned char)(n & 0xFF);
     uint16_t id = (uint16_t)(d->seg_id + (uint16_t)i);
     buf[4] = (unsigned char)(id >> 8);
     buf[5] = (unsigned char)(id & 0xFF);
-    buf[10] = buf[11] = 0;
-    uint16_t ipck = csum_fin(csum_add(buf, 20, 0));
-    buf[10] = (unsigned char)(ipck >> 8);
-    buf[11] = (unsigned char)(ipck & 0xFF);
-
     unsigned char *th = buf + 20;
     uint32_t seq = d->seg_seq + (uint32_t)off;
     th[4] = (unsigned char)(seq >> 24); th[5] = (unsigned char)(seq >> 16);
     th[6] = (unsigned char)(seq >> 8);  th[7] = (unsigned char)(seq & 0xFF);
     th[13] = last ? d->seg_flags : (unsigned char)(d->seg_flags & ~(unsigned char)0x09);
+    if (payload) {
+        *payload = pkt + d->seg_hdr + off;
+        return (ssize_t)n;   /* The TCP consumer parses the header without using its checksums. */
+    }
+
+    memcpy(buf + d->seg_hdr, pkt + d->seg_hdr + off, end - off);
+    buf[10] = buf[11] = 0;
+    uint16_t ipck = csum_fin(csum_add(buf, 20, 0));
+    buf[10] = (unsigned char)(ipck >> 8);
+    buf[11] = (unsigned char)(ipck & 0xFF);
     th[16] = th[17] = 0;
     uint16_t tck = seg_tcp_csum(buf, th, n - 20);
     th[16] = (unsigned char)(tck >> 8);
@@ -321,7 +325,9 @@ static void seg_take(struct tun_dev *d, size_t frame_n) {
     d->seg_flags = pkt[33];
 }
 
-ssize_t tun_read_packet(struct tun_dev *d, unsigned char *buf, size_t cap) {
+ssize_t tun_read_packet_view(struct tun_dev *d, unsigned char *buf, size_t cap,
+                             const unsigned char **payload) {
+    if (payload) *payload = NULL;
     if (!d->gso) return read(d->fd, buf, cap);
     if (!d->rx_gso) {
         /* The offload header comes on reads too. Without TUNSETOFFLOAD the packets behind it are
@@ -336,7 +342,7 @@ ssize_t tun_read_packet(struct tun_dev *d, unsigned char *buf, size_t cap) {
      * is not used. If allocation fails, fall back to one packet at a time. */
     if (!d->rx) {
         d->rx = malloc(VNET_HDR_LEN + TUN_FRAME_MAX);
-        if (!d->rx) { d->rx_gso = 0; return tun_read_packet(d, buf, cap); }
+        if (!d->rx) { d->rx_gso = 0; return tun_read_packet_view(d, buf, cap, payload); }
     }
     for (;;) {
         if (d->single) {
@@ -347,7 +353,7 @@ ssize_t tun_read_packet(struct tun_dev *d, unsigned char *buf, size_t cap) {
             return (ssize_t)n;
         }
         if (d->seg_i < d->seg_n) {
-            ssize_t n = seg_emit(d, buf, cap);
+            ssize_t n = seg_emit(d, buf, cap, payload);
             if (n > 0) return n;
             continue;
         }
@@ -355,6 +361,10 @@ ssize_t tun_read_packet(struct tun_dev *d, unsigned char *buf, size_t cap) {
         if (r <= (ssize_t)VNET_HDR_LEN) return r <= 0 ? r : 0;
         seg_take(d, (size_t)r);
     }
+}
+
+ssize_t tun_read_packet(struct tun_dev *d, unsigned char *buf, size_t cap) {
+    return tun_read_packet_view(d, buf, cap, NULL);
 }
 
 /* ---- IP header parsing --------------------------------------------------- */

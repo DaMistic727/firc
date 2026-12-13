@@ -2447,7 +2447,8 @@ static int up_add(struct conn *c, const struct tun_dev *tun, uint32_t seq, const
     return 0;
 }
 
-static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, size_t n) {
+static void handle_packet_view(const struct tun_dev *tun, const unsigned char *pkt, size_t n,
+                               const unsigned char *payload) {
     struct flow_key k;
     size_t off = 0;
 
@@ -2589,7 +2590,7 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
         size_t dn = n - off;
         if ((!dn && !fin) || k.seq != c->client_seq) return;
         /* Does not fit the early buffer: not acknowledged. */
-        if (dn && early_hold(c, pkt + off, dn) != 0) return;
+        if (dn && early_hold(c, payload ? payload : pkt + off, dn) != 0) return;
         c->client_seq += (uint32_t)dn;
         if (fin) { c->client_seq += 1; c->client_fin = 1; }
         c->last = g_now_s;
@@ -2688,10 +2689,11 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
      * the one before it was lost, and duplicate ACKs trigger the client's fast retransmit;
      * without them the hole closes only on timeout. A repeat of data already taken means our ACK
      * was lost, and without an answer the client would retry until it gives up. */
+    const unsigned char *data = payload ? payload : pkt + off;
     uint32_t exp = c->client_seq + (g_ls->up.c == c ? g_ls->up.n : 0);
     if ((int32_t)(k.seq - exp) < 0 && (int32_t)(k.seq + (uint32_t)data_n + (uint32_t)fin - exp) > 0) {
         uint32_t head = exp - k.seq;
-        off += head;
+        data += head;
         data_n -= head;
         k.seq = exp;
     }
@@ -2709,13 +2711,13 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
 
     /* Plain data, no FIN: gather it with the segments after it (see g_ls->up). */
     if (data_n && !fin) {
-        if (up_add(c, tun, k.seq, pkt + off, data_n) != 0) return;
+        if (up_add(c, tun, k.seq, data, data_n) != 0) return;
         if (g_ls->up.c == c) return;                    /* gathered: sent and acknowledged later */
         /* Larger than the gathering buffer: on its own, below. */
     }
 
     TR("client data %zu bytes -> server%s\n", data_n, fin ? " (and FIN)" : "");
-    int sr = data_n ? send_or_wait(c, tun, pkt + off, data_n) : SEND_OK;
+    int sr = data_n ? send_or_wait(c, tun, data, data_n) : SEND_OK;
     if (sr == SEND_REDIAL) return;
     if (sr == SEND_CLOSED) return;                  /* the packet did not go and never will */
     if (sr == SEND_AGAIN) {
@@ -2738,6 +2740,10 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
     /* The ACK is DEFERRED to the end of the TUN batch: up to 64 packets come per pass, and one
      * ACK with the last number acknowledges them all. */
     c->ack_due = 1;
+}
+
+static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, size_t n) {
+    handle_packet_view(tun, pkt, n, NULL);
 }
 
 /* Whether to hold the ACK to the client (DC_ACK_PACED, dialer.h): the queue to the node is above
@@ -4275,11 +4281,13 @@ static int loop_turn(struct loop *L, int max_ms) {
         int k;
         for (k = 0; k < TUN_DRAIN_MAX; k++) {
             uint64_t t0 = g_stats ? now_ns() : 0;
-            ssize_t rn = tun_read_packet(tun, L->pkt, sizeof(L->pkt));
+            const unsigned char *payload;
+            ssize_t rn = tun_read_packet_view(tun, L->pkt, sizeof(L->pkt), &payload);
             uint64_t t1 = g_stats ? now_ns() : 0;
             if (rn <= 0) break;
             if (g_stats) { g_st.tun_reads++; g_st.tun_read_ns += t1 - t0; }
-            handle_packet(tun, L->pkt, (size_t)rn);
+            if (payload) handle_packet_view(tun, L->pkt, (size_t)rn, payload);
+            else handle_packet(tun, L->pkt, (size_t)rn);
             if (g_stats) g_st.pkt_ns += now_ns() - t1;
         }
         /* Before the ACKs of this batch, so they already carry the window it calls for. */

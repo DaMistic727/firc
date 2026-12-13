@@ -147,6 +147,11 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
 
 /* Read one packet: strips the offload header the device adds and splits coalesced frames. */
 ssize_t tun_read_packet(struct tun_dev *d, unsigned char *buf, size_t cap);
+/* Same logical packet length. For split IPv4 TCP frames only, buf holds the
+ * headers without repaired checksums and *payload borrows the segment bytes
+ * until the next device read. Other packets are contiguous with *payload NULL. */
+ssize_t tun_read_packet_view(struct tun_dev *d, unsigned char *buf, size_t cap,
+                             const unsigned char **payload);
 
 /* Header for a data segment. The IP checksum is set, the TCP checksum is NOT: tun_write_data sets
  * it, since only it knows whether we or the kernel compute it. */
