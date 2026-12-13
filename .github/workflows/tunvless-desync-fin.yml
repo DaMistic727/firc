@@ -29,7 +29,7 @@ jobs:
       - name: Install Linux test tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iproute2 iptables openssl
+          sudo apt-get install -y --no-install-recommends iproute2 iptables openssl python3-cryptography ethtool bc
       - run: make -C src/tunvless fetch
       - run: make -C src/tunvless -j4 CFLAGS_EXTRA=-Werror
       - name: Compare client FIN before any data
@@ -43,3 +43,13 @@ jobs:
               | tee "$RUNNER_TEMP/desync-fin-$run.log"
             grep -Fx 'desync-fallback: 2 passed, 0 failed' "$RUNNER_TEMP/desync-fin-$run.log"
           done
+
+      - name: Complete the namespace checks past the previous failure
+        if: matrix.label == 'combined'
+        working-directory: src/tunvless
+        run: |
+          make -j4 out/tests/dsyplay
+          sudo sh tests/desync-fallback.sh
+          sudo sh tests/tlsrss.sh
+          sudo sh tests/run-tun-gso.sh
+          sudo sh tests/desync-tcp.sh
