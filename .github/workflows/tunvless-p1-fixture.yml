@@ -1,0 +1,25 @@
+name: tunvless P1 focused Linux fixture
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full commit SHA of the fixture and code under test
+        required: true
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: |
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          git checkout --detach "$CANDIDATE"
+          git rev-parse HEAD
+          make -C src/tunvless -j2 CFLAGS_EXTRA=-Werror SANITIZE=address out/tests/tunnelmatch
+          src/tunvless/out/tests/tunnelmatch
