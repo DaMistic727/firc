@@ -49,11 +49,14 @@ jobs:
 
       - name: Install Linux test tooling
         run: |
-          if [[ -f /etc/apt/sources.list.d/microsoft-prod.list ]]; then
-            sudo mv /etc/apt/sources.list.d/microsoft-prod.list /tmp/
+          apt_options=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
+                       -o Acquire::Retries=1 -o DPkg::Lock::Timeout=15)
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            apt_options+=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                          -o Dir::Etc::sourceparts=-)
           fi
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iperf3 strace ethtool
+          sudo timeout 90s apt-get "${apt_options[@]}" update
+          sudo timeout 90s apt-get "${apt_options[@]}" install -y --no-install-recommends nftables iperf3 strace ethtool
           sudo modprobe sch_netem
 
       - name: Build tc with netem seed support
