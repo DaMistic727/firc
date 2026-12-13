@@ -17,16 +17,16 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
         candidate:
-          - a4de674c4ca0ae1f5ddb01f6d419133692cbb01c
-          - 68b1bf5d897ce6ad7ba59863a5e6a0a7ac524ff0
-          - 86cddbe207ac5d1c04666f1c7d69e7afc30ec9eb
+          - 8189567dcf7c7fd6cbf65bd111254285abd28cc3
+          - 679be7ebbc76f50b63e776ae4868197d7571dc07
+          - 09114433185012907dd309ab2f79a772f3a287e5
           - 84643a46336d4eb4c2e769c2a03b848acccf84f3
         include:
-          - candidate: a4de674c4ca0ae1f5ddb01f6d419133692cbb01c
+          - candidate: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
             label: vision
-          - candidate: 68b1bf5d897ce6ad7ba59863a5e6a0a7ac524ff0
+          - candidate: 679be7ebbc76f50b63e776ae4868197d7571dc07
             label: workers
-          - candidate: 86cddbe207ac5d1c04666f1c7d69e7afc30ec9eb
+          - candidate: 09114433185012907dd309ab2f79a772f3a287e5
             label: combined
           - candidate: 84643a46336d4eb4c2e769c2a03b848acccf84f3
             label: duplex
@@ -69,3 +69,11 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: src/tunvless
         run: make -j4 O=out-san SANITIZE=address,undefined unit-test
+
+      - name: ThreadSanitizer on worker and connector fixtures
+        if: ${{ !cancelled() && matrix.runner == 'ubuntu-24.04' && (matrix.label == 'workers' || matrix.label == 'combined') }}
+        working-directory: src/tunvless
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          make -j4 O=out-tsan SANITIZE=thread out-tsan/tests/tunnelmatch
+          TSAN_OPTIONS=halt_on_error=1 out-tsan/tests/tunnelmatch
