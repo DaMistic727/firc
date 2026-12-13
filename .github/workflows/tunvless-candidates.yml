@@ -18,15 +18,15 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
         candidate:
           - a4de674c4ca0ae1f5ddb01f6d419133692cbb01c
-          - db0241c4650e93c757f1a32c671352b43df914f0
-          - 37b5e3f0579fe60cb26e6e24503a3eda21965bae
+          - 68b1bf5d897ce6ad7ba59863a5e6a0a7ac524ff0
+          - 86cddbe207ac5d1c04666f1c7d69e7afc30ec9eb
           - 84643a46336d4eb4c2e769c2a03b848acccf84f3
         include:
           - candidate: a4de674c4ca0ae1f5ddb01f6d419133692cbb01c
             label: vision
-          - candidate: db0241c4650e93c757f1a32c671352b43df914f0
+          - candidate: 68b1bf5d897ce6ad7ba59863a5e6a0a7ac524ff0
             label: workers
-          - candidate: 37b5e3f0579fe60cb26e6e24503a3eda21965bae
+          - candidate: 86cddbe207ac5d1c04666f1c7d69e7afc30ec9eb
             label: combined
           - candidate: 84643a46336d4eb4c2e769c2a03b848acccf84f3
             label: duplex
