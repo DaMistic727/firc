@@ -1,18 +1,16 @@
 name: tunvless production A/B lab
 
 on:
+  push:
+    branches: [perf/tunvless-p0-final-audit]
   workflow_dispatch:
-    inputs:
-      clean_one_stream_only:
-        description: Repeat the one-stream clean A/B
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 env:
-  CANDIDATE: 37b5e3f0579fe60cb26e6e24503a3eda21965bae
+  UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
+  CANDIDATE: e236c37aa2f1600e5bd55dbee730ecb590c1a644
 
 jobs:
   linux:
@@ -51,59 +49,48 @@ jobs:
           printf '%s  %s\n' "$SHA256" "$ASSET" | sha256sum -c
           unzip -o "$ASSET" xray
 
-      - name: Build the pinned candidate
+      - name: Build original upstream and the candidate
         shell: bash
         run: |
           python3 -m unittest discover -s src/tunvless/tests/bench -v
-          git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
-          source="$RUNNER_TEMP/candidate/src/tunvless"
-          make -C "$source" fetch
-          make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror
+          make -C src/tunvless fetch
           mkdir results
-          printf 'candidate %s\n' "$CANDIDATE" > results/variants.txt
-          sha256sum "$source/out/tunvless" >> results/variants.txt
+          for label in UPSTREAM CANDIDATE; do
+            sha=${!label}
+            git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
+            source="$RUNNER_TEMP/$label/src/tunvless"
+            ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
+            make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror
+            printf '%s %s\n' "$label" "$sha" >> results/variants.txt
+            sha256sum "$source/out/tunvless" >> results/variants.txt
+          done
 
-      - name: Capture independent HTTPS A/B measurements
+      - name: Measure worker scaling, Vision and dormant overhead
         shell: bash
         run: |
-          binary="$RUNNER_TEMP/candidate/src/tunvless/out/tunvless"
-          args=(
-            --build "baseline=$binary"
-            --build "vision=$binary"
-            --build "multicore=$binary"
-            --build "combined=$binary"
-            --build-env baseline:STEER_VISION_SPLICE=0
-            --build-env baseline:STEER_KERNEL_TCP_WORKERS=1
-            --build-env vision:STEER_VISION_SPLICE=1
-            --build-env vision:STEER_KERNEL_TCP_WORKERS=1
-            --build-env multicore:STEER_VISION_SPLICE=0
-            --build-env multicore:STEER_KERNEL_TCP_WORKERS=4
-            --build-env combined:STEER_VISION_SPLICE=1
-            --build-env combined:STEER_KERNEL_TCP_WORKERS=4
-            --require-log 'vision=Vision splice rx payload'
-            --require-log 'vision=Vision splice tx payload'
-            --require-log 'multicore=kernel TCP workers: 4'
-            --require-log 'multicore=kernel TCP worker [1-3] opened a redirected flow'
-            --require-log 'combined=Vision splice rx payload'
-            --require-log 'combined=Vision splice tx payload'
-            --require-log 'combined=kernel TCP workers: 4'
-            --require-log 'combined=kernel TCP worker [1-3] opened a redirected flow'
-          )
+          upstream="$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless"
+          binary="$RUNNER_TEMP/CANDIDATE/src/tunvless/out/tunvless"
+          args=(--build "upstream=$upstream")
+          for workers in 1 2 3 4; do
+            for splice in 0 1; do
+              label="workers-${workers}-splice-${splice}"
+              args+=(--build "$label=$binary"
+                --build-env "$label:STEER_VISION_SPLICE=$splice"
+                --build-env "$label:STEER_KERNEL_TCP_WORKERS=$workers"
+                --build-env "$label:STEER_VISION_SPLICE_STATS=1")
+              if [ "$workers" -gt 1 ]; then
+                args+=(--require-log "$label=kernel TCP workers: $workers")
+              fi
+            done
+          done
           common=(--routing kernel --flow vision --workload https --direction duplex
-                  --cgroup-root /sys/fs/cgroup --xray ./xray --timeout 90 --keep-going)
-          if [ "${{ inputs.clean_one_stream_only }}" = true ]; then
-            sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
-              --streams 1 --mib 32 --repeat 3 --latency-samples 20 --profile clean \
-              --output results/clean
-            exit
-          fi
+                  --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup
+                  --xray ./xray --timeout 90 --keep-going)
           result=0
           sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
-            --streams 1 4 16 --mib 32 --repeat 3 --latency-samples 20 --profile clean \
-            --output results/clean || result=1
+            --streams 4 16 --mib 32 --repeat 3 --profile clean --output results/clean || result=1
           sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
-            --streams 4 --mib 8 --repeat 3 --latency-samples 20 --profile loss \
-            --output results/loss || result=1
+            --streams 4 --mib 8 --repeat 3 --profile loss --output results/loss || result=1
           exit "$result"
 
       - name: Make lab logs available to the artifact collector

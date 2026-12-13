@@ -28,7 +28,7 @@ MASK = "mask.firc.test"
 SID = "0123456789abcdef"
 PORT = 18443
 REDIR = 3600
-EXPERIMENT_OPTIONS = ("STEER_VISION_SPLICE", "STEER_KERNEL_TCP_WORKERS")
+EXPERIMENT_OPTIONS = ("STEER_VISION_SPLICE", "STEER_KERNEL_TCP_WORKERS", "STEER_VISION_SPLICE_STATS")
 IPERF_PORT = 5201
 IPERF_DOWNLOAD_PORT = 5202
 BENCH = Path(__file__).resolve().parent
@@ -331,6 +331,7 @@ table ip bench {{
         if port:
             cmd += ["--tcp-port", str(port)]
         tun = background(stack, self.client, log, *cmd, env=env, cgroup=self.cgroup)
+        self.tunnel_process = tun
         if route:
             wait_for(lambda: f"dev {dev}" in run("ip", "-n", self.client, "route", "show", TARGET + "/32"),
                      f"tunvless route on {dev}")
@@ -488,7 +489,8 @@ table ip bench {{
                         raise RuntimeError(f"idle clients failed, see {held}")
                     return f"holding {idle}" in held.read_text()
                 wait_for(ready, f"{idle} idle HTTPS connections", timeout=self.args.timeout)
-            self.workload(workload, direction, streams, folder, warm=True)
+            if not self.args.fresh_timing:
+                self.workload(workload, direction, streams, folder, warm=True)
             tracer = None
             if traced:
                 tracer = subprocess.Popen(["strace", "-f", "-c", "-o", str(folder / "strace.txt"),
@@ -526,6 +528,22 @@ table ip bench {{
                 self.check_redirects(redirect_chains, expected, workers)
             if samples is None and self.args.latency_samples:
                 samples = self.short_requests(self.args.latency_samples, 1)
+            splice = None
+            if self.variant_env.get("STEER_VISION_SPLICE_STATS") == "1":
+                stop(self.tunnel_process)
+                if self.tunnel_process.returncode != 0:
+                    raise RuntimeError(f"tunnel exited unsuccessfully; see {log}")
+                counters = re.findall(r"^.*vision-splice-total\[(\d+)\]: tx=(\d+) rx=(\d+) bytes$",
+                                      log.read_text(), re.M)
+                owners = int(self.variant_env.get("STEER_KERNEL_TCP_WORKERS", "1"))
+                if sorted(int(owner) for owner, _, _ in counters) != list(range(owners)):
+                    raise RuntimeError(f"expected counters from {owners} owners; see {log}")
+                splice = {"tx_bytes": sum(int(tx) for _, tx, _ in counters),
+                          "rx_bytes": sum(int(rx) for _, _, rx in counters),
+                          "owners": {owner: {"tx_bytes": int(tx), "rx_bytes": int(rx)}
+                                     for owner, tx, rx in counters}}
+                if self.variant_env.get("STEER_VISION_SPLICE") == "0" and (splice["tx_bytes"] or splice["rx_bytes"]):
+                    raise RuntimeError(f"splice bytes with the feature disabled; see {log}")
             user, system, host_system, host_irq, host_softirq, host_busy = (
                 (after[key] - before[key]) / HZ
                 for key in ("user_ticks", "system_ticks", "host_system_ticks", "host_irq_ticks",
@@ -550,7 +568,7 @@ table ip bench {{
                           host_system_s=host_system, host_irq_s=host_irq,
                           host_softirq_s=host_softirq, host_busy_s=host_busy,
                           host_kernel_s=host_system + host_irq + host_softirq,
-                          build_env=self.variant_env,
+                          build_env=self.variant_env, vision_splice=splice,
                           client_tcp_retransmits=net_after["client_retransmits"] - net_before["client_retransmits"],
                           server_tcp_retransmits=net_after["server_retransmits"] - net_before["server_retransmits"],
                           network_before=net_before, network_after=net_after,
@@ -605,6 +623,7 @@ def cli(lab_type=Lab):
     p.add_argument("--duration", type=positive, default=15, help="iperf3 duration in seconds")
     p.add_argument("--iperf-duplex", choices=("native", "split"), default="native",
                    help="native --bidir, or simultaneous -R and upload tests on separate ports")
+    p.add_argument("--fresh-timing", action="store_true", help="time the first transfer on a fresh process")
     p.add_argument("--warmup", type=positive, default=3, help="separate iperf3 warmup in seconds")
     p.add_argument("--mib", type=positive, default=16, help="MiB per HTTPS transfer")
     p.add_argument("--repeat", type=positive, default=3)
@@ -641,6 +660,9 @@ def cli(lab_type=Lab):
         except re.error as error:
             p.error(f"invalid activation marker {spec!r}: {error}")
     args.require_log = require_log
+    if any(env.get("STEER_VISION_SPLICE_STATS") == "1" for env in args.build_env.values()):
+        if not args.fresh_timing or args.latency_samples or any(args.idle) or lab_type is not Lab:
+            p.error("splice totals require fresh timing with no latency probes or idle holders, in one process")
     if args.cgroup_root is not None:
         args.cgroup_root = args.cgroup_root.resolve()
     if any(n < 0 for n in args.idle):
