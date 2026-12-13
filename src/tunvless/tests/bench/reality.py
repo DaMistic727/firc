@@ -72,9 +72,13 @@ def stop(proc, sig=signal.SIGTERM):
             proc.wait()
 
 
-def background(stack, ns, log, *argv, env=None):
+def background(stack, ns, log, *argv, env=None, cgroup=None):
+    command = ["ip", "netns", "exec", ns, *argv]
+    # ip netns exec can remount /sys. Join the cgroup before entering the network namespace.
+    if cgroup is not None:
+        command = cgroup_command(cgroup, command)
     with log.open("ab") as file:
-        proc = subprocess.Popen(["ip", "netns", "exec", ns, *argv],
+        proc = subprocess.Popen(command,
                                 stdin=subprocess.DEVNULL, stdout=file, stderr=file, env=env)
     stack.callback(stop, proc)
     return proc
@@ -324,9 +328,7 @@ table ip bench {{
             cmd += ["-a", f"203.0.113.{port - REDIR + 16}/32"]
         if port:
             cmd += ["--tcp-port", str(port)]
-        if self.cgroup is not None:
-            cmd = cgroup_command(self.cgroup, cmd)
-        tun = background(stack, self.client, log, *cmd, env=env)
+        tun = background(stack, self.client, log, *cmd, env=env, cgroup=self.cgroup)
         if route:
             wait_for(lambda: f"dev {dev}" in run("ip", "-n", self.client, "route", "show", TARGET + "/32"),
                      f"tunvless route on {dev}")
