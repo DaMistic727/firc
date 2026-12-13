@@ -280,7 +280,12 @@ class Lab:
 table ip bench {{
     chain out {{
         type nat hook output priority -100; policy accept;
-        ip daddr {TARGET} tcp dport {{ {self.target_ports} }} counter redirect to :{REDIR}
+        ip daddr {TARGET} tcp dport {{ {self.target_ports} }} redirect to :{REDIR}
+    }}
+    chain verify {{
+        type filter hook output priority -99; policy accept;
+        ip daddr {TARGET} tcp dport {{ {self.target_ports} }} reject
+        tcp dport {REDIR} ct status dnat tcp flags & (syn | ack) == syn counter
     }}
 }}""")
         else:
