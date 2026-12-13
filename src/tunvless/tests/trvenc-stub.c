@@ -6,6 +6,10 @@
 #include "transport.h"
 #include "ech.h"
 
+/* These fixtures deliberately have no TLS record writer. */
+int tls13_write_prepared(struct tls13 *t, unsigned char *wire, size_t n, size_t cap)
+    { (void)t; (void)wire; (void)n; (void)cap; return TLS13_ESTATE; }
+
 /* The same for ECH (ech.c, HPKE on the crypto library): trsec.c calls it only for a node with
  * `ech`, and these tests have none. The real ECH is tested by tests/echmatch.c
  * (`make crypto-test`) and tests/ech.sh (`make interop`). */
