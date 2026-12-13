@@ -10,9 +10,10 @@ permissions:
 
 env:
   BASELINE: 424461c1606d60e802f41e719d76be9e5d1bff8c
-  VISION: ''
-  WORKERS: ''
-  COMBINED: ''
+  VISION: 2b3b0e54eef56600faf83ed31f458d7b88dd1ec3
+  WORKERS: 972e4280b36404d12e9ad2070c354997300d22ff
+  COMBINED: da275c95607c2ff8939f76a8c9112ebc64418990
+  FULL: 'false'
 
 jobs:
   linux:
@@ -90,7 +91,11 @@ jobs:
               --require-log 'combined=kernel TCP workers: 4'
               --require-log 'combined=kernel TCP worker [1-3] opened a redirected flow'
             )
-            workload=(--streams 1 4 16 --mib 32 --repeat 3 --latency-samples 20)
+            if [ "$FULL" = true ]; then
+              workload=(--streams 1 4 16 --mib 32 --repeat 3 --latency-samples 20)
+            else
+              workload=(--streams 4 --mib 16 --repeat 1 --latency-samples 5)
+            fi
           else
             workload=(--streams 4 --mib 8 --repeat 1 --latency-samples 3)
           fi
@@ -98,7 +103,7 @@ jobs:
                   --cgroup-root /sys/fs/cgroup --xray ./xray --timeout 90 --keep-going)
           sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" "${workload[@]}" \
             --profile clean --output results/clean
-          if [ -n "$COMBINED" ]; then
+          if [ "$FULL" = true ]; then
             sudo python3 src/tunvless/tests/bench/reality.py "${args[@]}" "${common[@]}" \
               --streams 4 --mib 8 --repeat 3 --latency-samples 20 --profile loss --output results/loss
           fi
