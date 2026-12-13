@@ -161,7 +161,9 @@ def snapshot(pids):
             else:
                 result[key] = result.get(key, 0) + value
     cpu = Path("/proc/stat").read_text().splitlines()[0].split()
-    result.update(host_system_ticks=int(cpu[3]), host_softirq_ticks=int(cpu[7]))
+    result.update(host_system_ticks=int(cpu[3]), host_irq_ticks=int(cpu[6]),
+                  host_softirq_ticks=int(cpu[7]),
+                  host_busy_ticks=sum(map(int, (cpu[1], cpu[2], cpu[3], cpu[6], cpu[7]))))
     return result
 
 
@@ -219,7 +221,7 @@ class Lab:
         self.body = folder / "upload.bin"
         self.check_body = folder / "check-upload.bin"
         self.digests = {}
-        for path, size in ((self.body, args.mib * 1024**2), (self.check_body, 1024**2)):
+        for path, size in ((self.body, args.mib * 1024**2), (self.check_body, 4 * 1024**2)):
             with path.open("wb") as file:
                 file.truncate(size)
             with path.open("rb") as file:
@@ -344,10 +346,12 @@ table ip bench {{
             stack.callback(self.redirect, False)
         return [pid]
 
-    def https(self, size, direction, upload=None, output=None):
+    def https(self, size, direction, upload=None, output=None, rate=None):
         opts = ["--output", str(output or "/dev/null")]
         if direction == "upload":
             opts += ["--upload-file", str(upload)]
+        if rate:
+            opts += ["--limit-rate", rate]
         report = in_ns(self.client, "curl", "--silent", "--show-error", "--fail", "--noproxy", "*",
                        "--http1.1", "--tlsv1.3", "--cacert", self.cert,
                        "--resolve", f"{MASK}:8443:{TARGET}", "--max-time", str(self.args.timeout),
@@ -364,7 +368,7 @@ table ip bench {{
             raise RuntimeError(f"HTTPS downloaded {down} of {size} bytes")
         return up, down, float(seconds)
 
-    def https_bulk(self, direction, streams, folder, body=None):
+    def https_bulk(self, direction, streams, folder, body=None, rate=None):
         body = body or self.body
         size = body.stat().st_size
         directions = {"download": ["download"], "upload": ["upload"],
@@ -372,7 +376,7 @@ table ip bench {{
         jobs = directions * streams
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             result = list(pool.map(lambda item: self.https(size, item[1], body, folder / f"reply-{item[0]}"
-                                                           if item[1] == "upload" else None),
+                                                           if item[1] == "upload" else None, rate),
                                    enumerate(jobs)))
         return sum(r[0] for r in result), sum(r[1] for r in result)
 
@@ -432,7 +436,9 @@ table ip bench {{
             log = folder / "trace.log"
             self.start_tun(stack, binary, routing, flow, workers, log, trace=True)
             streams = workers if self.layout != "single" else 1
-            self.https_bulk("duplex", streams, folder, self.check_body)
+            # Force distinct application writes after the direct handoff.
+            # Timing runs use unpaced connections on a fresh process.
+            self.https_bulk("duplex", streams, folder, self.check_body, rate="4m")
             trace = log.read_text()
             for pattern in self.args.require_log.get(label, []):
                 if not pattern.search(trace):
@@ -510,9 +516,10 @@ table ip bench {{
                 self.check_redirects(redirect_chains, expected, workers)
             if samples is None and self.args.latency_samples:
                 samples = self.short_requests(self.args.latency_samples, 1)
-            user, system, host_system, host_softirq = (
+            user, system, host_system, host_irq, host_softirq, host_busy = (
                 (after[key] - before[key]) / HZ
-                for key in ("user_ticks", "system_ticks", "host_system_ticks", "host_softirq_ticks"))
+                for key in ("user_ticks", "system_ticks", "host_system_ticks", "host_irq_ticks",
+                                      "host_softirq_ticks", "host_busy_ticks"))
             per_thread = {tid: (ticks - before["thread_ticks"].get(tid, 0)) / HZ
                           for tid, ticks in after["thread_ticks"].items()}
             result = dict(build=label, layout=self.layout, routing=routing, flow=flow, workers=workers, profile=profile,
@@ -530,7 +537,10 @@ table ip bench {{
                           owner_thread_cpu_s=[per_thread[pid] for pid in pids],
                           cpu_seconds_per_gib=(user + system) * 1024**3 / (up + down)
                           if workload != "short" else None,
-                          host_system_s=host_system, host_softirq_s=host_softirq,
+                          host_system_s=host_system, host_irq_s=host_irq,
+                          host_softirq_s=host_softirq, host_busy_s=host_busy,
+                          host_kernel_s=host_system + host_irq + host_softirq,
+                          build_env=self.variant_env,
                           client_tcp_retransmits=net_after["client_retransmits"] - net_before["client_retransmits"],
                           server_tcp_retransmits=net_after["server_retransmits"] - net_before["server_retransmits"],
                           network_before=net_before, network_after=net_after,
