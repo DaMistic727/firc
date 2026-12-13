@@ -17,9 +17,9 @@ jobs:
         include:
           - candidate: 424461c1606d60e802f41e719d76be9e5d1bff8c
             label: upstream
-          - candidate: 5eafb4eb54a2878a8359cf216aff22c51f3bbb08
+          - candidate: cb23b1e4f0db0d9d43293cc17cb341b808731011
             label: duplex-fix
-          - candidate: 417ad2931ec3d0666bbe0029b0d07c2880610040
+          - candidate: 2b67d7a76731c9f79bd0c7eca8ef49f09cd0eac5
             label: combined
     name: Desync FIN (${{ matrix.label }})
     steps:
