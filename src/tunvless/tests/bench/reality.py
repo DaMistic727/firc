@@ -111,7 +111,7 @@ def qdisc(ns, dev):
     return json.loads(in_ns(ns, "tc", "-s", "-j", "qdisc", "show", "dev", dev))
 
 
-def shape(ns, dev, profile):
+def shape(ns, dev, profile, seed=None):
     rtt, loss, rate = PROFILES[profile]
     if profile == "clean":
         if any(row["kind"] == "netem" for row in qdisc(ns, dev)):
@@ -121,7 +121,12 @@ def shape(ns, dev, profile):
             "delay", f"{rtt / 2:g}ms", "rate", f"{rate}mbit"]
     if loss:
         args += ["loss", f"{loss:g}%"]
+    if seed is not None:
+        args += ["seed", str(seed)]
     in_ns(ns, *args)
+    if seed is not None and not any(
+            row.get("options", {}).get("seed") == seed for row in qdisc(ns, dev)):
+        raise RuntimeError(f"netem did not report seed {seed} on {dev}")
 
 
 def retransmits(ns):
@@ -512,6 +517,11 @@ table ip bench {{
                 stack.callback(stop, tracer, signal.SIGINT)
                 wait_for(lambda: all(re.search(r"^TracerPid:\s+[1-9]", Path(
                     f"/proc/{pid}/status").read_text(), re.M) for pid in pids), "strace attachment")
+            pair_seed = getattr(self.args, "netem_pair_seed", None)
+            if pair_seed is not None and PROFILES[profile][1]:
+                # Give each paired trial a fresh packet sequence after trace preflight.
+                for side, dev in enumerate(("brc0", "brs0")):
+                    shape(self.router, dev, profile, pair_seed + 2 * repetition + side)
             net_before = self.network_counters()
             redirect_before = self.redirected() if routing == "kernel" else {}
             before = snapshot(pids)
@@ -644,6 +654,7 @@ def cli(lab_type=Lab):
     p.add_argument("--latency-samples", type=int, default=100, help="HTTPS samples after bulk, 0 disables")
     p.add_argument("--timeout", type=positive, default=300)
     p.add_argument("--keep-going", action="store_true", help="retain failed cases and run remaining trials")
+    p.add_argument("--netem-pair-seed", type=positive, help="seed fresh loss streams per repetition")
     p.add_argument("--syscalls", action="store_true", help="repeat each trial separately under strace")
     p.add_argument("--iperf-udp-rate", help="iperf3 UDP target bitrate per stream (TUN only)")
     p.add_argument("--iperf-tcp-window", help="iperf3 TCP socket buffer size (TUN only)")

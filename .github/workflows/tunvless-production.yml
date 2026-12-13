@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync]
+        options: [tcp, udp, queue, short, window, desync, tcp-seeded, udp-seeded]
         default: tcp
       routing:
         type: choice
@@ -49,9 +49,23 @@ jobs:
 
       - name: Install Linux test tooling
         run: |
+          if [[ -f /etc/apt/sources.list.d/microsoft-prod.list ]]; then
+            sudo mv /etc/apt/sources.list.d/microsoft-prod.list /tmp/
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nftables iperf3 strace ethtool
           sudo modprobe sch_netem
+
+      - name: Build tc with netem seed support
+        if: endsWith(inputs.workload, '-seeded')
+        run: |
+          sudo apt-get install -y --no-install-recommends bison flex
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://cdn.kernel.org/pub/linux/utils/net/iproute2/iproute2-6.6.0.tar.xz -o iproute2.tar.xz
+          printf '%s  %s\n' 8738c804afd09f0bf756937f0c3de23117832a98d8cbbf50386cf5005cd613ce iproute2.tar.xz | sha256sum -c
+          tar -xf iproute2.tar.xz
+          make -C iproute2-6.6.0 -j"$(nproc)" SUBDIRS="lib tc"
+          iproute2-6.6.0/tc/tc -V
 
       - name: Fetch and verify Xray
         env:
@@ -101,6 +115,19 @@ jobs:
                 2>&1 | tee "results/desync-$label.log" || result=1
             done
             exit "$result"
+          elif [[ "$WORKLOAD" == *-seeded ]]; then
+            seeded=(sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH"
+                    python3 src/tunvless/tests/bench/reality.py "${common[@]}"
+                    --flow encrypted --direction duplex --idle 0 --profile loss
+                    --netem-pair-seed 441000 --latency-samples 10)
+            if [[ "$WORKLOAD" == udp-seeded ]]; then
+              scenario=(--workload iperf --iperf-udp-rate 20M --iperf-duplex split
+                        --streams 4 --duration 6)
+            else
+              scenario=(--workload https --streams 1 4 --mib 12)
+            fi
+            "${seeded[@]}" "${scenario[@]}" --repeat 8 --output results/loss
+            "${seeded[@]}" "${scenario[@]}" --repeat 2 --syscalls --output results/loss-traced
           elif [[ "$WORKLOAD" == udp ]]; then
             "${bench[@]}" --workload iperf --iperf-udp-rate 20M --iperf-duplex split \
               --flow encrypted vision --direction download duplex --duration 6 --latency-samples 10 \
