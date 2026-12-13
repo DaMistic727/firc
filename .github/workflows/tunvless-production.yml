@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CANDIDATE: b06d78f8841f950609960710f41b2c4f45756b3d
+  CANDIDATE: 37b5e3f0579fe60cb26e6e24503a3eda21965bae
 
 jobs:
   linux:
