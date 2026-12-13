@@ -97,7 +97,8 @@ jobs:
             --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
             --xray ./xray --timeout 90 --keep-going \
             --streams 4 --mib 12 --repeat 1 --profile loss --output results/diagnostic
-          sudo grep -H '^QUEUE_AUDIT ' results/diagnostic/*/tun.log | tee results/queue-counters.txt
+          sudo find results/diagnostic -type f -name tun.log -exec grep -H '^QUEUE_AUDIT ' {} + \
+            | tee results/queue-counters.txt
           test "$(wc -l < results/queue-counters.txt)" -eq 4
 
       - name: Make lab logs available to the artifact collector
