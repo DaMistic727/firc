@@ -18,17 +18,17 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
         candidate:
           - 8189567dcf7c7fd6cbf65bd111254285abd28cc3
-          - 679be7ebbc76f50b63e776ae4868197d7571dc07
-          - 63456e0e15719f3fc2125c4e55db7d364c774951
-          - 718597e9da7f01298d010951a9962979711db993
+          - c413013bb8016b91ae55b06c432d96f13b2b369b
+          - 417ad2931ec3d0666bbe0029b0d07c2880610040
+          - 5eafb4eb54a2878a8359cf216aff22c51f3bbb08
         include:
           - candidate: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
             label: vision
-          - candidate: 679be7ebbc76f50b63e776ae4868197d7571dc07
+          - candidate: c413013bb8016b91ae55b06c432d96f13b2b369b
             label: workers
-          - candidate: 63456e0e15719f3fc2125c4e55db7d364c774951
+          - candidate: 417ad2931ec3d0666bbe0029b0d07c2880610040
             label: combined
-          - candidate: 718597e9da7f01298d010951a9962979711db993
+          - candidate: 5eafb4eb54a2878a8359cf216aff22c51f3bbb08
             label: duplex
     timeout-minutes: 30
     steps:
@@ -76,4 +76,4 @@ jobs:
         run: |
           sudo sysctl -w vm.mmap_rnd_bits=28
           make -j4 O=out-tsan SANITIZE=thread out-tsan/tests/tunnelmatch
-          TSAN_OPTIONS=halt_on_error=1 out-tsan/tests/tunnelmatch
+          TSAN_OPTIONS=halt_on_error=1 out-tsan/tests/tunnelmatch --worker-handoffs
