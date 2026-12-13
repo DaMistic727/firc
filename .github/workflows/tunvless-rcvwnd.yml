@@ -1,0 +1,40 @@
+name: tunvless receive-window parity
+
+on:
+  push:
+    branches: [perf/tunvless-p0-rcvwnd]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - candidate: 424461c1606d60e802f41e719d76be9e5d1bff8c
+            label: upstream
+          - candidate: 718597e9da7f01298d010951a9962979711db993
+            label: old-queue
+    name: Receive window (${{ matrix.label }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.candidate }}
+      - name: Install Linux test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2
+          sudo modprobe sch_netem
+      - run: make -C src/tunvless fetch
+      - run: make -C src/tunvless -j4 CFLAGS_EXTRA=-Werror
+      - name: Check window scaling and unscaled control
+        working-directory: src/tunvless
+        shell: bash
+        run: |
+          set -o pipefail
+          sudo sh tests/rcvwnd.sh | tee "$RUNNER_TEMP/rcvwnd.log"
+          grep -Fx 'rcvwnd: 8 ok, 0 fail' "$RUNNER_TEMP/rcvwnd.log"
