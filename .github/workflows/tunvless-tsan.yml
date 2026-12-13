@@ -15,9 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - candidate: 219567f594cdb89c3cf09acc8bff68c32890b3ec
+          - candidate: c413013bb8016b91ae55b06c432d96f13b2b369b
             label: workers
-          - candidate: 62308575cda27e94bd06ceca332b72e2b4e1fcd4
+          - candidate: 19add90c2862c86f0fbb181063e76c9a8871cf6d
             label: combined
     name: Worker handoffs (${{ matrix.label }})
     steps:
