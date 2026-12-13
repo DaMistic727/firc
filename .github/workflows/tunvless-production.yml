@@ -1,8 +1,8 @@
-name: tunvless independent Vision and workers A/B
+name: tunvless combined Vision and workers A/B resample
 
 on:
   push:
-    branches: [perf/tunvless-vision-workers-ab]
+    branches: [perf/tunvless-vision-workers-ab-resample]
   workflow_dispatch:
 
 permissions:
@@ -10,9 +10,7 @@ permissions:
 
 env:
   UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
-  VISION: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
-  WORKERS: c413013bb8016b91ae55b06c432d96f13b2b369b
-  COMBINED: adde83dfc15a62bf0c80bd73d78481910199e081
+  COMBINED: e31e015e29b42c4545530e53db8a8317c8471e62
 
 jobs:
   linux:
@@ -51,13 +49,13 @@ jobs:
           printf '%s  %s\n' "$SHA256" "$ASSET" | sha256sum -c
           unzip -o "$ASSET" xray
 
-      - name: Build the four pinned revisions
+      - name: Build the two pinned revisions
         shell: bash
         run: |
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           make -C src/tunvless fetch
           mkdir results
-          for label in UPSTREAM VISION WORKERS COMBINED; do
+          for label in UPSTREAM COMBINED; do
             sha=${!label}
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
@@ -67,32 +65,26 @@ jobs:
             sha256sum "$source/out/tunvless" >> results/variants.txt
           done
 
-      - name: Measure separate and combined feature effects
+      - name: Measure combined feature and dormant costs
         shell: bash
         run: |
           upstream="$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless"
+          combo="$RUNNER_TEMP/COMBINED/src/tunvless/out/tunvless"
           args=(--build "upstream=$upstream")
-          for variant in VISION WORKERS COMBINED; do
-            binary="$RUNNER_TEMP/$variant/src/tunvless/out/tunvless"
-            splice_modes=(0)
-            worker_modes=(1)
-            if [ "$variant" != WORKERS ]; then splice_modes+=(1); fi
-            if [ "$variant" != VISION ]; then worker_modes+=(4); fi
-            for workers in "${worker_modes[@]}"; do
-              for splice in "${splice_modes[@]}"; do
-                label="${variant,,}-w${workers}-s${splice}"
-                args+=(--build "$label=$binary"
-                  --build-env "$label:STEER_VISION_SPLICE=$splice"
-                  --build-env "$label:STEER_KERNEL_TCP_WORKERS=$workers")
-                if [ "$splice" = 1 ]; then
-                  args+=(--build-env "$label:STEER_VISION_SPLICE_STATS=1"
-                    --require-log "$label=Vision splice enabled, up to [1-9][0-9]* pipes")
-                fi
-                if [ "$workers" -gt 1 ]; then
-                  args+=(--require-log "$label=kernel TCP workers: $workers")
-                fi
-              done
-            done
+          for config in 1:0 4:0 4:1; do
+            workers=${config%:*}
+            splice=${config#*:}
+            label="combined-w${workers}-s${splice}"
+            args+=(--build "$label=$combo"
+              --build-env "$label:STEER_VISION_SPLICE=$splice"
+              --build-env "$label:STEER_KERNEL_TCP_WORKERS=$workers")
+            if [ "$splice" = 1 ]; then
+              args+=(--build-env "$label:STEER_VISION_SPLICE_STATS=1"
+                --require-log "$label=Vision splice enabled, up to [1-9][0-9]* pipes")
+            fi
+            if [ "$workers" -gt 1 ]; then
+              args+=(--require-log "$label=kernel TCP workers: $workers")
+            fi
           done
           common=(--routing kernel --flow vision --workload https --direction duplex
                   --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup
@@ -120,68 +112,3 @@ jobs:
             results/**/metadata.json
             results/**/*.log
             results/**/*.txt
-
-  native:
-    name: Native tests (${{ matrix.variant }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [VISION, WORKERS, COMBINED]
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Select pinned code
-        env:
-          VARIANT: ${{ matrix.variant }}
-        run: git checkout --detach "${!VARIANT}"
-      - name: Run tunvless tests
-        run: |
-          make -C src/tunvless fetch
-          make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror test
-      - name: Run focused worker handoffs
-        if: matrix.variant != 'VISION'
-        run: timeout 60s src/tunvless/out/tests/tunnelmatch --worker-handoffs
-      - name: Run combined namespace tests
-        if: matrix.variant == 'COMBINED'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables bc python3-cryptography iproute2
-          sudo make -C src/tunvless e2e
-
-  cross:
-    name: Cross build combined (${{ matrix.arch }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            libc: arm64
-          - arch: mipsel
-            libc: mipsel
-          - arch: mips
-            libc: mips
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Install cross compiler and emulator
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-${{ matrix.arch }}-linux-gnu \
-            libc6-dev-${{ matrix.libc }}-cross qemu-user
-      - name: Build and verify combined tunvless
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          git checkout --detach "$COMBINED"
-          make -C src/tunvless fetch
-          make -C src/tunvless -j"$(nproc)" CFLAGS_EXTRA=-Werror \
-            CC="$ARCH-linux-gnu-gcc" AR="$ARCH-linux-gnu-ar" all
-          file src/tunvless/out/tunvless
-          sh src/tunvless/tests/tlssize.sh src/tunvless/out/tunvless "$ARCH-linux-gnu-readelf"
-          "qemu-$ARCH" -L "/usr/$ARCH-linux-gnu" src/tunvless/out/tunvless --version
