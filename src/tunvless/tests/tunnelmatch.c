@@ -5946,6 +5946,13 @@ static void t_due_writable(void) {
     loop_turn(&g_L_due, 200);
     check(due_mono() - t1 >= 150, "due writable: the loop sleeps while the socket is full");
     check(!g_due_sent && (c->armed & ARM_OUT), "due writable: not kicked while full, writability watched");
+    int calls = g_due_n;
+    check(g_L_due.efd >= 0, "due writable: fixture wakeup fd");
+    for (int i = 0; i < 4; i++) {
+        efd_wake(g_L_due.efd);
+        loop_turn(&g_L_due, 0);
+    }
+    check(c->fm_wait == 2 && g_due_n == calls, "due writable: unrelated wakeups do not retry the blocked writer");
     unsigned char b[65536];
     while (recv(sp[1], b, sizeof b, MSG_DONTWAIT) > 0) {}
     uint64_t drained = due_mono();
@@ -5954,8 +5961,9 @@ static void t_due_writable(void) {
     for (int i = 0; i < n; i++)
         if (ev[i].data.u32 == (uint32_t)(c - g_conns) && (ev[i].events & EPOLLOUT)) out = 1;
     check(out, "due writable: the drained socket wakes the loop");
-    while (!g_due_sent && due_mono() < drained + 5000 && g_live_n) loop_turn(&g_L_due, 100);
-    check(g_due_sent && g_due_sent >= drained, "due writable: kicked once the socket drains, not before");
+    loop_turn(&g_L_due, 0);
+    check(g_due_sent && g_due_sent >= drained && !c->fm_wait,
+          "due writable: the writable event drains the queue in its turn");
     due_close(&g_L_due);
     close(sp[1]);
 }
