@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue]
+        options: [tcp, udp, queue, short]
         default: tcp
       routing:
         type: choice
@@ -100,6 +100,9 @@ jobs:
             "${bench[@]}" --workload https --flow vision --direction duplex \
               --streams 4 --mib 12 --idle 0 16 --repeat 3 --latency-samples 10 \
               --syscalls --profile clean loss --output results/queue
+          elif [[ "$WORKLOAD" == short ]]; then
+            "${bench[@]}" --workload short --flow encrypted vision --direction download \
+              --streams 1 4 --requests 100 --repeat 3 --syscalls --profile clean loss --output results/short
           else
             "${bench[@]}" --workload https --flow encrypted vision --direction duplex \
               --streams 1 4 --mib 12 --idle 0 16 --repeat 3 --latency-samples 10 \
@@ -119,6 +122,6 @@ jobs:
           name: p1-ab-${{ matrix.arch }}
           path: |
             results/**/*.jsonl
-            results/**/metadata.json
+            results/**/*.json
             results/**/*.log
             results/**/*.txt
