@@ -1,8 +1,8 @@
-name: tunvless disabled Vision loss confirmation
+name: tunvless disabled Vision with paired netem seeds
 
 on:
   push:
-    branches: [perf/tunvless-vision-dormant-loss]
+    branches: [perf/tunvless-vision-seeded-loss]
   workflow_dispatch:
 
 permissions:
@@ -33,8 +33,17 @@ jobs:
       - name: Install Linux test tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables iperf3 strace ethtool
+          sudo apt-get install -y --no-install-recommends nftables iperf3 ethtool bison flex
           sudo modprobe sch_netem
+
+      - name: Build tc with netem seed support
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://cdn.kernel.org/pub/linux/utils/net/iproute2/iproute2-6.6.0.tar.xz -o iproute2.tar.xz
+          printf '%s  %s\n' 8738c804afd09f0bf756937f0c3de23117832a98d8cbbf50386cf5005cd613ce iproute2.tar.xz | sha256sum -c
+          tar -xf iproute2.tar.xz
+          make -C iproute2-6.6.0 -j"$(nproc)" SUBDIRS="lib tc"
+          iproute2-6.6.0/tc/tc -V
 
       - name: Fetch and verify Xray
         env:
@@ -66,13 +75,13 @@ jobs:
         run: |
           upstream="$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless"
           vision="$RUNNER_TEMP/VISION/src/tunvless/out/tunvless"
-          sudo python3 src/tunvless/tests/bench/reality.py \
+          sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH" python3 src/tunvless/tests/bench/reality.py \
             --build "upstream=$upstream" --build "vision-w1-s0=$vision" \
             --build-env "vision-w1-s0:STEER_VISION_SPLICE=0" \
             --routing kernel --flow vision --workload https --direction duplex \
             --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
             --xray ./xray --timeout 90 --keep-going \
-            --streams 4 --mib 8 --repeat 7 --profile loss --output results/loss
+            --netem-pair-seed 441000 --streams 4 --mib 8 --repeat 6 --profile loss --output results/loss
 
       - name: Make lab logs available to the artifact collector
         if: always()
