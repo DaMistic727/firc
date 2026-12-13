@@ -17,8 +17,10 @@ jobs:
         include:
           - candidate: 424461c1606d60e802f41e719d76be9e5d1bff8c
             label: upstream
-          - candidate: 718597e9da7f01298d010951a9962979711db993
-            label: old-queue
+          - candidate: 5eafb4eb54a2878a8359cf216aff22c51f3bbb08
+            label: duplex-fix
+          - candidate: 417ad2931ec3d0666bbe0029b0d07c2880610040
+            label: combined
     name: Receive window (${{ matrix.label }})
     steps:
       - uses: actions/checkout@v5
