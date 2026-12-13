@@ -1,0 +1,111 @@
+name: tunvless legacy kernel smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full commit SHA for the tunvless candidate
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.series }} on QEMU x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - series: '4.19'
+            release: 4.19.0-27-cloud-amd64
+            package: linux-signed-amd64/linux-image-4.19.0-27-cloud-amd64_4.19.316-1_amd64.deb
+            sha256: 6461700294ed6108381d84f6bf004bfc0525b27a9075535f95ec354762760ad0
+          - series: '3.16'
+            release: 3.16.0-11-amd64
+            package: linux/linux-image-3.16.0-11-amd64_3.16.84-1_amd64.deb
+            sha256: 53caa497afc8d2046ae89c22973ccfde6014f9dd15b1cb0563edbb9ff9f045a7
+    env:
+      CANDIDATE: ${{ inputs.candidate_sha }}
+      KERNEL_RELEASE: ${{ matrix.release }}
+      KERNEL_PACKAGE: ${{ matrix.package }}
+      KERNEL_SHA256: ${{ matrix.sha256 }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install QEMU and initramfs tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static cpio qemu-system-x86
+
+      - name: Build relay tests from the pinned candidate
+        shell: bash
+        run: |
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          source_dir="$RUNNER_TEMP/legacy-source"
+          mkdir "$source_dir"
+          git archive "$CANDIDATE" src/tunvless src/backend-c | tar -x -C "$source_dir"
+          make -C "$source_dir/src/tunvless" -j2 CFLAGS_EXTRA=-Werror out/tests/tunnelmatch
+          printf 'Candidate: %s\n' "$CANDIDATE"
+          sha256sum "$source_dir/src/tunvless/out/tests/tunnelmatch"
+
+      - name: Prepare the Debian guest
+        shell: bash
+        run: |
+          guest="$RUNNER_TEMP/legacy-guest"
+          mkdir -p "$guest/root/"{bin,dev,proc,sys}
+          install -d -m 1777 "$guest/root/tmp"
+          curl -fsSL --retry 3 --max-time 120 \
+            "https://archive.debian.org/debian-security/pool/updates/main/l/$KERNEL_PACKAGE" \
+            -o "$guest/kernel.deb"
+          printf '%s  %s\n' "$KERNEL_SHA256" "$guest/kernel.deb" | sha256sum -c -
+          dpkg-deb -x "$guest/kernel.deb" "$guest/kernel"
+          install -m 755 /bin/busybox "$guest/root/bin/busybox"
+          ln -s busybox "$guest/root/bin/sh"
+          sudo mknod "$guest/root/dev/console" c 5 1
+          install -m 755 "$RUNNER_TEMP/legacy-source/src/tunvless/out/tests/tunnelmatch" \
+            "$guest/root/bin/"
+          # tunnelmatch interposes libc functions through dlsym(RTLD_NEXT).
+          libraries=$(ldd "$guest/root/bin/tunnelmatch")
+          while IFS= read -r library; do
+            cp --dereference --parents "$library" "$guest/root"
+          done < <(awk '/=> \// { print $3 } /^[[:space:]]*\// { print $1 }' <<< "$libraries")
+          cat > "$guest/root/init" <<'INIT'
+          #!/bin/sh
+          set -eu
+          trap '/bin/busybox poweroff -f' EXIT
+          /bin/busybox mount -t devtmpfs devtmpfs /dev
+          /bin/busybox mount -t proc proc /proc
+          /bin/busybox mount -t sysfs sysfs /sys
+          /bin/busybox ip link set lo up
+          release=$(/bin/busybox uname -r)
+          /bin/busybox uname -a
+          /bin/tunnelmatch
+          echo "FIRC_LEGACY_KERNEL_PASS $release"
+          INIT
+          chmod 755 "$guest/root/init"
+          (cd "$guest/root" && find . -print0 | cpio --null -o -H newc --owner=0:0) \
+            | gzip -1 > "$guest/initramfs.cpio.gz"
+
+      - name: Verify the relay with the guest kernel
+        shell: bash
+        run: |
+          guest="$RUNNER_TEMP/legacy-guest"
+          timeout --kill-after=10s 180s qemu-system-x86_64 \
+            -machine pc,accel=tcg -cpu max -smp 2 -m 512 \
+            -nodefaults -display none -serial stdio -monitor none -nic none -no-reboot \
+            -kernel "$guest/kernel/boot/vmlinuz-$KERNEL_RELEASE" -initrd "$guest/initramfs.cpio.gz" \
+            -append 'console=ttyS0 rdinit=/init quiet panic=1' \
+            | tr -d '\r' | tee "$RUNNER_TEMP/legacy-kernel.log"
+          grep -Fx "FIRC_LEGACY_KERNEL_PASS $KERNEL_RELEASE" "$RUNNER_TEMP/legacy-kernel.log"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tunvless-linux-${{ matrix.series }}-guest
+          path: ${{ runner.temp }}/legacy-kernel.log
+          if-no-files-found: ignore
