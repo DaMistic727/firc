@@ -122,7 +122,7 @@ static int read_full(struct tls13 *t, unsigned char *buf, size_t n) {
  * takes everything pending (up to 16 KB), and records are served from the buffer without new
  * calls.
  *
- * The data stream passes may_wait = 0: poll first, never block, and leave an incomplete record
+ * The data stream passes may_wait = 0: never block, and leave an incomplete record
  * in the buffer so the loop moves on to other connections. The handshake, which must wait,
  * reads the link directly (read_record_fd). */
 /* The remainder moves to the start of the buffer only when the free tail runs short: with
@@ -142,14 +142,15 @@ static int rbuf_fill(struct tls13 *t, int may_wait) {
     }
     if (t->rbuf_n >= sizeof(t->rbuf)) return TLS13_ETOOBIG;
 
-    if (!may_wait && !fm_pending(t->fm)) {
+    if (t->fm && !may_wait && !fm_pending(t->fm)) {
         struct pollfd p = { .fd = t->fd, .events = POLLIN };
         int pr = poll(&p, 1, 0);
         if (pr <= 0 || !(p.revents & POLLIN)) return TLS13_EAGAIN;
     }
     unsigned char *at = t->rbuf + t->rbuf_n;
     size_t room = sizeof(t->rbuf) - t->rbuf_n;
-    ssize_t r = t->fm ? fm_recv(t->fm, t->fd, at, room, may_wait ? 0 : MSG_DONTWAIT, 0) : read(t->fd, at, room);
+    int flags = may_wait ? 0 : MSG_DONTWAIT;
+    ssize_t r = t->fm ? fm_recv(t->fm, t->fd, at, room, flags, 0) : recv(t->fd, at, room, flags);
     if (r == 0) return TLS13_ECLOSED;
     if (r < 0) {
         if (errno == EINTR) return 0;
