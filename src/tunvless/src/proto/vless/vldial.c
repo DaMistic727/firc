@@ -315,13 +315,17 @@ static int xudp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
         case XS_DATA: {
             size_t take = (size_t)s->dg_want - s->dg_have;
             if (take > n) take = n;
-            memcpy(s->dg + s->dg_have, d, take);
+            const unsigned char *payload = d;
+            if (s->dg_have || take < s->dg_want) {
+                memcpy(s->dg + s->dg_have, d, take);
+                payload = s->dg;
+            }
             s->dg_have = (uint16_t)(s->dg_have + take);
             d += take;
             n -= take;
             if (s->dg_have < s->dg_want) return 0;
             s->xs = XS_LEN;
-            if (!s->xdiscard && emit(arg, s->dg, s->dg_want) != 0) return -1;
+            if (!s->xdiscard && emit(arg, payload, s->dg_want) != 0) return -1;
             s->dg_want = 0;
             s->dg_have = 0;
             break;
@@ -545,7 +549,12 @@ static int udp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
         }
         size_t need = (size_t)s->dg_want - s->dg_have;
         size_t take = n < need ? n : need;
-        memcpy(s->dg + s->dg_have, d, take);
+        /* The callback consumes the payload before returning, while d is still valid. */
+        const unsigned char *payload = d;
+        if (s->dg_have || take < s->dg_want) {
+            memcpy(s->dg + s->dg_have, d, take);
+            payload = s->dg;
+        }
         s->dg_have = (uint16_t)(s->dg_have + take);
         d += take;
         n -= take;
@@ -554,7 +563,7 @@ static int udp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
         /* A whole datagram goes to the client. The stack refreshes the connection's timestamp
          * on every datagram passed; otherwise a receive-only flow would be evicted as idle while
          * it works. */
-        if (emit(arg, s->dg, s->dg_want) != 0) return -1;
+        if (emit(arg, payload, s->dg_want) != 0) return -1;
         s->dg_want = 0;
         s->dg_have = 0;
     }

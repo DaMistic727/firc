@@ -24,6 +24,55 @@ static struct flow_key key6(unsigned char first, unsigned char last) {
     return k;
 }
 
+struct received_datagram {
+    const unsigned char *data;
+    size_t len;
+    int count;
+};
+
+static int receive_datagram(void *arg, const unsigned char *data, size_t len) {
+    struct received_datagram *r = arg;
+    r->data = data;
+    r->len = len;
+    r->count++;
+    return 0;
+}
+
+static void test_datagram_storage(void) {
+    const unsigned char udp[] = {0, 3, 'a', 'b', 'c'};
+    const unsigned char xudp[] = {0, 4, 0, 0, 2, 1, 0, 3, 'a', 'b', 'c'};
+    struct vl_sess sess = {0};
+    struct received_datagram r = {0};
+
+    check("whole UDP return", 0, udp_downstream(&sess, udp, sizeof udp, receive_datagram, &r));
+    check("whole UDP emitted", 1, r.count);
+    check("whole UDP borrows record storage", 1, r.data == udp + 2);
+    check_mem("whole UDP bytes", "abc", r.data, r.len);
+
+    check("whole XUDP return", 0, xudp_downstream(&sess, xudp, sizeof xudp, receive_datagram, &r));
+    check("whole XUDP emitted", 2, r.count);
+    check("whole XUDP borrows record storage", 1, r.data == xudp + 8);
+    check_mem("whole XUDP bytes", "abc", r.data, r.len);
+
+    check("partial UDP head", 0, udp_downstream(&sess, udp, 3, receive_datagram, &r));
+    check("partial UDP waits", 2, r.count);
+    check("partial UDP tail", 0, udp_downstream(&sess, udp + 3, 2, receive_datagram, &r));
+    check("partial UDP emitted", 3, r.count);
+    check_mem("partial UDP reassembled", "abc", r.data, r.len);
+
+    check("partial XUDP head", 0, xudp_downstream(&sess, xudp, 9, receive_datagram, &r));
+    check("partial XUDP waits", 3, r.count);
+    check("partial XUDP tail", 0, xudp_downstream(&sess, xudp + 9, 2, receive_datagram, &r));
+    check("partial XUDP emitted", 4, r.count);
+    check_mem("partial XUDP reassembled", "abc", r.data, r.len);
+
+    unsigned char keepalive[sizeof xudp];
+    memcpy(keepalive, xudp, sizeof keepalive);
+    keepalive[4] = 4;
+    check("XUDP keepalive", 0, xudp_downstream(&sess, keepalive, sizeof keepalive, receive_datagram, &r));
+    check("XUDP keepalive discarded", 4, r.count);
+}
+
 int main(void) {
     static const unsigned char dg[5] = { 0, 3, 'a', 'b', 'c' };
     unsigned char out[128];
@@ -91,5 +140,6 @@ int main(void) {
     xudp_gid(&m, b);
     check("v4 and v6 keys with the same first 4 bytes differ", 1, memcmp(a, b, 8) != 0);
 
+    test_datagram_storage();
     return unit_done("xudpmatch");
 }
