@@ -1,0 +1,45 @@
+name: tunvless desync FIN parity
+
+on:
+  push:
+    branches: [perf/tunvless-p0-desync-fin]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - candidate: 424461c1606d60e802f41e719d76be9e5d1bff8c
+            label: upstream
+          - candidate: 5eafb4eb54a2878a8359cf216aff22c51f3bbb08
+            label: duplex-fix
+          - candidate: 417ad2931ec3d0666bbe0029b0d07c2880610040
+            label: combined
+    name: Desync FIN (${{ matrix.label }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.candidate }}
+      - name: Install Linux test tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 iptables openssl
+      - run: make -C src/tunvless fetch
+      - run: make -C src/tunvless -j4 CFLAGS_EXTRA=-Werror
+      - name: Compare client FIN before any data
+        working-directory: src/tunvless
+        shell: bash
+        run: |
+          set -o pipefail
+          make -j4 out/tests/dsymempre
+          for run in 1 2 3; do
+            sudo env CASE='client_fin_before_data_dials_nothing' sh tests/desync-fallback.sh \
+              | tee "$RUNNER_TEMP/desync-fin-$run.log"
+            grep -Fx 'desync-fallback: 2 passed, 0 failed' "$RUNNER_TEMP/desync-fin-$run.log"
+          done
