@@ -4139,19 +4139,23 @@ static int loop_turn(struct loop *L, int max_ms) {
             continue;
         }
         if (c->fm_wait && !c->aborted) {
-            int next;
-            int dr = conn_due(c, now / 1000000, &next);
-            if (dr == SEND_REDIAL) {
-                pend++;
-                continue;
+            /* A blocked writer with an armed fd resumes on its own event. Still
+             * check timers and writers whose writable registration is unavailable. */
+            if (c->fm_wait != 2 || c->mux || c->fd < 0 || !(c->armed & ARM_OUT)) {
+                int next;
+                int dr = conn_due(c, now / 1000000, &next);
+                if (dr == SEND_REDIAL) {
+                    pend++;
+                    continue;
+                }
+                if (dr) {
+                    conn_node_lost(c);
+                    conn_reset(c, tun);
+                    li--;
+                    continue;
+                }
+                if (next > 0 && next < wait_ms) wait_ms = next;
             }
-            if (dr) {
-                conn_node_lost(c);
-                conn_reset(c, tun);
-                li--;
-                continue;
-            }
-            if (next > 0 && next < wait_ms) wait_ms = next;
             if (c->srv_closed) {
                 int64_t left = c->fm_wait ? CLOSE_DRAIN_MS - (int64_t)((now - c->closed_at) / 1000000) : 0;
                 if (left < wait_ms) wait_ms = left > 0 ? (int)left : 0;
@@ -4354,8 +4358,20 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (!c->used || c->pending || c->born_turn == g_turn) continue;
         /* The queue to the node has room: the held ACK can go (flush_acks below rechecks
          * readiness itself). Writability alone means nothing to read, so skip the read. */
-        if (L->evs[i].events & EPOLLOUT) out_woke = 1;
-        if (!(L->evs[i].events & ~(uint32_t)EPOLLOUT)) continue;
+        uint32_t events = L->evs[i].events;
+        if (events & EPOLLOUT) out_woke = 1;
+        if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) && c->fm_wait == 2 && !c->mux && !c->aborted) {
+            int next;
+            int dr = conn_due(c, g_now_ns / 1000000, &next);
+            if (dr == SEND_REDIAL) continue;
+            if (dr) {
+                conn_node_lost(c);
+                conn_reset(c, tun);
+                continue;
+            }
+            room_watch(c);
+        }
+        if (!(events & ~(uint32_t)EPOLLOUT)) continue;
         /* Data already read is handled by the second pass below; skipped here so that one
          * connection does not get a double share per turn at the expense of the others. */
         if (c->rx_ready) continue;
