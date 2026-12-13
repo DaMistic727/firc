@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short]
+        options: [tcp, udp, queue, short, window]
         default: tcp
       routing:
         type: choice
@@ -103,6 +103,10 @@ jobs:
           elif [[ "$WORKLOAD" == short ]]; then
             "${bench[@]}" --workload short --flow encrypted vision --direction download \
               --streams 1 4 --requests 100 --repeat 3 --syscalls --profile clean loss --output results/short
+          elif [[ "$WORKLOAD" == window ]]; then
+            "${bench[@]}" --workload iperf --flow encrypted --direction download \
+              --iperf-tcp-window 8K --streams 1 --duration 4 --timeout 20 --repeat 3 \
+              --latency-samples 0 --profile clean --output results/small-window
           else
             "${bench[@]}" --workload https --flow encrypted vision --direction duplex \
               --streams 1 4 --mib 12 --idle 0 16 --repeat 3 --latency-samples 10 \

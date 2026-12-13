@@ -401,6 +401,8 @@ table ip bench {{
                "-p", str(port), "-P", str(streams), "-t", str(seconds), *options]
         if self.args.iperf_udp_rate:
             cmd += ["-u", "-b", self.args.iperf_udp_rate, "-l", "1200"]
+        if self.args.iperf_tcp_window:
+            cmd += ["-w", self.args.iperf_tcp_window]
         name = f"{'warm-' if warm else ''}iperf{suffix}"
         path = folder / f"{name}.json"
         log = folder / f"{name}.log"
@@ -642,9 +644,12 @@ def cli(lab_type=Lab):
     p.add_argument("--keep-going", action="store_true", help="retain failed cases and run remaining trials")
     p.add_argument("--syscalls", action="store_true", help="repeat each trial separately under strace")
     p.add_argument("--iperf-udp-rate", help="iperf3 UDP target bitrate per stream (TUN only)")
+    p.add_argument("--iperf-tcp-window", help="iperf3 TCP socket buffer size (TUN only)")
     args = p.parse_args()
-    if args.iperf_udp_rate and (args.routing != ["tun"] or args.workload != ["iperf"]):
-        p.error("--iperf-udp-rate requires --routing tun --workload iperf")
+    if args.iperf_udp_rate and args.iperf_tcp_window:
+        p.error("choose either UDP or a TCP socket buffer size")
+    if (args.iperf_udp_rate or args.iperf_tcp_window) and (args.routing != ["tun"] or args.workload != ["iperf"]):
+        p.error("iperf3 UDP and window trials require --routing tun --workload iperf")
     args.builds = {}
     for spec in args.build:
         label, sep, path = spec.partition("=")
