@@ -1,8 +1,8 @@
-name: tunvless lazy TCP queue A/B
+name: tunvless lazy TCP queue and readiness A/B
 
 on:
   push:
-    branches: [perf/tunvless-p0-queue-counters]
+    branches: [perf/tunvless-p0-queue-ready-ab]
   workflow_dispatch:
 
 permissions:
@@ -10,7 +10,7 @@ permissions:
 
 env:
   UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
-  DUPLEX: cb23b1e4f0db0d9d43293cc17cb341b808731011
+  READY: bba307927529173e2fc158f225ebe32e8262548e
   IDENTITY: 27f3f1a2675939a3c015decaf74d2b95568780cd
 
 jobs:
@@ -56,7 +56,7 @@ jobs:
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           make -C src/tunvless fetch
           mkdir results
-          for label in UPSTREAM DUPLEX IDENTITY; do
+          for label in UPSTREAM READY IDENTITY; do
             sha=${!label}
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
@@ -71,17 +71,17 @@ jobs:
         run: |
           sudo python3 src/tunvless/tests/bench/reality.py \
             --build "upstream=$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless" \
-            --build "duplex-fix=$RUNNER_TEMP/DUPLEX/src/tunvless/out/tunvless" \
+            --build "lazy-ready=$RUNNER_TEMP/READY/src/tunvless/out/tunvless" \
             --build "lazy-queue=$RUNNER_TEMP/IDENTITY/src/tunvless/out/tunvless" \
             --routing kernel --flow vision --workload https --direction duplex \
             --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
             --xray ./xray --timeout 90 --keep-going \
-            --streams 4 --mib 12 --repeat 3 --profile loss clean --output results/timing
+            --streams 4 --mib 12 --repeat 3 --profile loss --output results/timing
 
       - name: Native candidate regression tests
         if: always()
         run: |
-          make -C "$RUNNER_TEMP/IDENTITY/src/tunvless" -j"$(nproc)" test > results/native-test.log 2>&1 || {
+          make -C "$RUNNER_TEMP/READY/src/tunvless" -j"$(nproc)" test > results/native-test.log 2>&1 || {
             tail -100 results/native-test.log
             exit 1
           }
@@ -94,10 +94,10 @@ jobs:
           object="$RUNNER_TEMP/queue-io.o"
           cc -O2 -Wall -Wextra -Werror -c "$bench/queue-io.c" -o "$object"
           hooks="$object -Wl,--wrap=send,--wrap=sendmsg,--wrap=write,--wrap=epoll_wait,--wrap=_exit"
-          for label in UPSTREAM DUPLEX IDENTITY; do
+          for label in UPSTREAM READY IDENTITY; do
             source="$RUNNER_TEMP/$label/src/tunvless"
             if [ "$label" != UPSTREAM ]; then
-              python3 "$bench/instrument-queue.py" "$source" "$label"
+              python3 "$bench/instrument-queue.py" "$source" IDENTITY
             fi
             rm "$source/out/tunvless"
             make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror LDFLAGS="$hooks"
@@ -106,7 +106,7 @@ jobs:
           done
           sudo python3 "$bench/reality.py" \
             --build "upstream=$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless" \
-            --build "duplex-fix=$RUNNER_TEMP/DUPLEX/src/tunvless/out/tunvless" \
+            --build "lazy-ready=$RUNNER_TEMP/READY/src/tunvless/out/tunvless" \
             --build "lazy-queue=$RUNNER_TEMP/IDENTITY/src/tunvless/out/tunvless" \
             --routing kernel --flow vision --workload https --direction duplex \
             --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
