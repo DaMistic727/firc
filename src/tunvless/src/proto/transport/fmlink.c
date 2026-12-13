@@ -276,13 +276,21 @@ static int enqueue(struct fm_link *l, const unsigned char *d, size_t n, int64_t 
         d += UINT32_MAX;
         n -= UINT32_MAX;
     }
+    /* Identity TCP already stores queued bytes contiguously. Record boundaries
+     * do not need separate sends, and there is no pacing delay to preserve. */
+    struct fm_piece *last = !l->n && l->qp_len == 1 ? &l->qp[l->qp_head] : NULL;
+    int merge = last && gap <= 0 && !last->gap && n <= UINT32_MAX - last->n;
     if (q_room((void **)&l->qd, &l->qd_head, l->qd_len, &l->qd_cap, n, 1) ||
-        q_room((void **)&l->qp, &l->qp_head, l->qp_len, &l->qp_cap, 1, sizeof(struct fm_piece))) {
+        (!merge && q_room((void **)&l->qp, &l->qp_head, l->qp_len, &l->qp_cap, 1, sizeof(struct fm_piece)))) {
         l->why = "out of memory for the send queue";
         return TR_EIO;
     }
     memcpy(l->qd + l->qd_head + l->qd_len, d, n);
     l->qd_len += n;
+    if (merge) {
+        last->n += (uint32_t)n;
+        return 0;
+    }
     l->qp[l->qp_head + l->qp_len].n = (uint32_t)n;
     l->qp[l->qp_head + l->qp_len].gap = gap32(gap);
     l->qp_len++;
