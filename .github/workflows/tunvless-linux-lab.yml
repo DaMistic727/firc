@@ -1,0 +1,107 @@
+name: tunvless P1 native duplex comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  duplex:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        candidate:
+          - 424461c1606d60e802f41e719d76be9e5d1bff8c
+          - cb23b1e4f0db0d9d43293cc17cb341b808731011
+          - 299959fba9105bf6d4fb7839d070c534d610f805
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+            asset: Xray-linux-64.zip
+            sha: b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            asset: Xray-linux-arm64-v8a.zip
+            sha: 64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables iperf3 strace ethtool
+          sudo modprobe sch_netem
+      - name: Fetch pinned Xray release
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          curl -fsSL --retry 3 "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/$ASSET" -o "$ASSET"
+          printf '%s  %s\n' "$SHA" "$ASSET" | sha256sum -c
+          unzip -o "$ASSET" xray
+      - name: Check out the pinned duplex candidate
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/duplex" "${{ matrix.candidate }}"
+          make -C "$RUNNER_TEMP/duplex/src/tunvless" fetch
+      - id: build
+        run: make -C "$RUNNER_TEMP/duplex/src/tunvless" -j"$(nproc)" CFLAGS_EXTRA=-Werror
+      - name: Test that a saturated TCP sender yields to the tunnel loop
+        run: |
+          cd "$RUNNER_TEMP/duplex/src/tunvless"
+          make -j"$(nproc)" out/tests/xconnmatch CFLAGS_EXTRA=-Werror
+          out/tests/xconnmatch
+      - name: Record production revision and build hash
+        run: |
+          mkdir -p results
+          git -C "$RUNNER_TEMP/duplex" rev-parse HEAD > results/production-sha.txt
+          sha256sum "$RUNNER_TEMP/duplex/src/tunvless/out/tunvless" >> results/production-sha.txt
+      - name: Validate metric parser
+        run: |
+          python3 -m unittest discover -s src/tunvless/tests/bench -v
+      - name: Build pinned iperf3 for a bidirectional cross-check
+        run: |
+          curl -fsSL --retry 3 https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz -o iperf-3.22.1.tar.gz
+          printf '%s  %s\n' de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9 iperf-3.22.1.tar.gz | sha256sum -c
+          tar -xzf iperf-3.22.1.tar.gz
+          cd iperf-3.22.1
+          ./configure --disable-shared --enable-static
+          make -j"$(nproc)"
+          src/iperf3 --version
+      - name: Isolate native duplex by transport
+        run: |
+          sudo env "PATH=$PWD/iperf-3.22.1/src:$PATH" python3 src/tunvless/tests/bench/bidir-isolate.py \
+            --xray ./xray --reality-py src/tunvless/tests/bench/reality.py \
+            --tunvless "$RUNNER_TEMP/duplex/src/tunvless/out/tunvless" --out results/isolate \
+            --path tun-encrypted tun-vision kernel-encrypted kernel-vision \
+            --streams 4 --repeat 2 --xray-log info
+      - name: Verify native bidirectional payload at the original deadline
+        run: |
+          python3 - <<'PYCODE'
+          import json
+          from pathlib import Path
+
+          rows = [json.loads(line) for line in Path("results/isolate/results.jsonl").read_text().splitlines()]
+          failed = [row for row in rows if row.get("exit") != 0 or row.get("error")
+                    or not row.get("up_bytes") or not row.get("down_bytes")]
+          print(f"{len(rows) - len(failed)}/{len(rows)} native bidirectional trials passed")
+          for row in failed:
+              print(row)
+          if len(rows) != 8 or failed:
+              raise SystemExit(1)
+          PYCODE
+      - if: always()
+        run: |
+          if [ -d results ]; then
+            sudo find results -type d -exec chmod a+rx {} +
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bidir-isolate-${{ matrix.arch }}-${{ matrix.candidate }}
+          path: |
+            results/**/*.txt
+            results/**/*.jsonl
+            results/**/iperf-client.json
+            results/**/*.log
