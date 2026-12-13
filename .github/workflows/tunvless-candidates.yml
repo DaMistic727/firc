@@ -19,16 +19,16 @@ jobs:
         candidate:
           - 8189567dcf7c7fd6cbf65bd111254285abd28cc3
           - 679be7ebbc76f50b63e776ae4868197d7571dc07
-          - 09114433185012907dd309ab2f79a772f3a287e5
-          - 84643a46336d4eb4c2e769c2a03b848acccf84f3
+          - 63456e0e15719f3fc2125c4e55db7d364c774951
+          - 718597e9da7f01298d010951a9962979711db993
         include:
           - candidate: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
             label: vision
           - candidate: 679be7ebbc76f50b63e776ae4868197d7571dc07
             label: workers
-          - candidate: 09114433185012907dd309ab2f79a772f3a287e5
+          - candidate: 63456e0e15719f3fc2125c4e55db7d364c774951
             label: combined
-          - candidate: 84643a46336d4eb4c2e769c2a03b848acccf84f3
+          - candidate: 718597e9da7f01298d010951a9962979711db993
             label: duplex
     timeout-minutes: 30
     steps:
