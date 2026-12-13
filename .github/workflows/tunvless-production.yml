@@ -1,16 +1,28 @@
-name: tunvless single-owner workers confirmation
+name: tunvless P1 independent A/B
 
 on:
-  push:
-    branches: [perf/tunvless-workers-dormant-clean]
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full candidate SHA from the fork
+        required: true
+      workload:
+        type: choice
+        options: [tcp, udp]
+        default: tcp
+      routing:
+        type: choice
+        options: [tun, kernel]
+        default: tun
 
 permissions:
   contents: read
 
 env:
   UPSTREAM: 424461c1606d60e802f41e719d76be9e5d1bff8c
-  WORKERS: c413013bb8016b91ae55b06c432d96f13b2b369b
+  CANDIDATE: ${{ inputs.candidate }}
+  WORKLOAD: ${{ inputs.workload }}
+  ROUTING: ${{ inputs.routing }}
 
 jobs:
   linux:
@@ -25,6 +37,10 @@ jobs:
             arch: x86-64
             asset: Xray-linux-64.zip
             sha: b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            asset: Xray-linux-arm64-v8a.zip
+            sha: 64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
     steps:
       - uses: actions/checkout@v5
         with:
@@ -51,8 +67,9 @@ jobs:
           python3 -m unittest discover -s src/tunvless/tests/bench -v
           make -C src/tunvless fetch
           mkdir results
-          for label in UPSTREAM WORKERS; do
+          for label in UPSTREAM CANDIDATE; do
             sha=${!label}
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
             ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
@@ -61,17 +78,23 @@ jobs:
             sha256sum "$source/out/tunvless" >> results/variants.txt
           done
 
-      - name: Repeat clean measurements with one owner
+      - name: Measure matched runs
         shell: bash
         run: |
-          upstream="$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless"
-          workers="$RUNNER_TEMP/WORKERS/src/tunvless/out/tunvless"
-          sudo python3 src/tunvless/tests/bench/reality.py \
-            --build "upstream=$upstream" --build "workers-w1-s0=$workers" \
-            --routing kernel --flow vision --workload https --direction duplex \
-            --fresh-timing --latency-samples 0 --cgroup-root /sys/fs/cgroup \
-            --xray ./xray --timeout 90 --keep-going \
-            --streams 16 --mib 32 --repeat 7 --profile clean --output results/clean
+          common=(--build "upstream=$RUNNER_TEMP/UPSTREAM/src/tunvless/out/tunvless"
+                  --build "candidate=$RUNNER_TEMP/CANDIDATE/src/tunvless/out/tunvless"
+                  --routing "$ROUTING" --fresh-timing --cgroup-root /sys/fs/cgroup
+                  --xray ./xray --timeout 90 --keep-going)
+          bench=(sudo python3 src/tunvless/tests/bench/reality.py "${common[@]}")
+          if [[ "$WORKLOAD" == udp ]]; then
+            "${bench[@]}" --workload iperf --iperf-udp-rate 20M --iperf-duplex split \
+              --flow encrypted vision --direction download duplex --duration 6 --latency-samples 10 \
+              --streams 1 4 --repeat 3 --syscalls --profile clean loss --output results/udp
+          else
+            "${bench[@]}" --workload https --flow encrypted vision --direction duplex \
+              --streams 1 4 --mib 12 --idle 0 16 --repeat 3 --latency-samples 10 \
+              --syscalls --profile clean loss --output results/tcp
+          fi
 
       - name: Make lab logs available to the artifact collector
         if: always()
@@ -83,7 +106,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: vision-workers-ab-${{ matrix.arch }}
+          name: p1-ab-${{ matrix.arch }}
           path: |
             results/**/*.jsonl
             results/**/metadata.json

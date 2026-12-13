@@ -265,6 +265,8 @@ class Lab:
                                                                  "shortIds": [SID]}}}],
             "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
                 {"action": "allow", "network": "tcp", "ip": [TARGET], "port": self.target_ports},
+                *([{"action": "allow", "network": "udp", "ip": [TARGET], "port": self.target_ports}]
+                  if self.args.iperf_udp_rate else []),
                 {"action": "block", "delay": 0},
             ]}}],
         }
@@ -397,6 +399,8 @@ table ip bench {{
         options = {"download": ["-R"], "upload": [], "duplex": ["--bidir"]}[direction]
         cmd = ["ip", "netns", "exec", self.client, "iperf3", "-J", "-c", TARGET,
                "-p", str(port), "-P", str(streams), "-t", str(seconds), *options]
+        if self.args.iperf_udp_rate:
+            cmd += ["-u", "-b", self.args.iperf_udp_rate, "-l", "1200"]
         name = f"{'warm-' if warm else ''}iperf{suffix}"
         path = folder / f"{name}.json"
         log = folder / f"{name}.log"
@@ -637,7 +641,10 @@ def cli(lab_type=Lab):
     p.add_argument("--timeout", type=positive, default=300)
     p.add_argument("--keep-going", action="store_true", help="retain failed cases and run remaining trials")
     p.add_argument("--syscalls", action="store_true", help="repeat each trial separately under strace")
+    p.add_argument("--iperf-udp-rate", help="iperf3 UDP target bitrate per stream (TUN only)")
     args = p.parse_args()
+    if args.iperf_udp_rate and (args.routing != ["tun"] or args.workload != ["iperf"]):
+        p.error("--iperf-udp-rate requires --routing tun --workload iperf")
     args.builds = {}
     for spec in args.build:
         label, sep, path = spec.partition("=")
