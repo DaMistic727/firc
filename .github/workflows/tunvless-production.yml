@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, tcp-seeded, udp-seeded]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded]
         default: tcp
       routing:
         type: choice
@@ -106,7 +106,35 @@ jobs:
             common+=(--build "p0-queue=$RUNNER_TEMP/QUEUE_BASE/src/tunvless/out/tunvless")
           fi
           bench=(sudo python3 src/tunvless/tests/bench/reality.py "${common[@]}")
-          if [[ "$WORKLOAD" == desync ]]; then
+          if [[ "$WORKLOAD" == desync-first ]]; then
+            tests="$GITHUB_WORKSPACE/src/tunvless/tests"
+            awk '
+              /^CLIENT_RAW=/ {exit}
+              /^PP=""/ {print; print "PP2=\"\""; next}
+              /^    rm -rf "\$tmp"/ {
+                print "    if [ \"$fail\" != 0 ]; then cat \"$tmp/peer.out\" \"$tmp/peer.err\" 2>/dev/null; fi"
+              }
+              {print}
+            ' "$tests/desync-dial.sh" > "$tests/desync-first.sh"
+            printf '\necho "desync-first: $pass passed, $fail failed"\n[ "$fail" = 0 ]\n' \
+              >> "$tests/desync-first.sh"
+            grep -q '^check "a second flow also relays"' "$tests/desync-first.sh"
+            for label in UPSTREAM CANDIDATE; do
+              make -C "$RUNNER_TEMP/$label/src/tunvless" -j2 CFLAGS_EXTRA=-Werror out/tests/dsymempre
+            done
+            for repetition in {1..8}; do
+              labels=(UPSTREAM CANDIDATE)
+              if (( repetition % 2 == 0 )); then labels=(CANDIDATE UPSTREAM); fi
+              for label in "${labels[@]}"; do
+                source="$RUNNER_TEMP/$label/src/tunvless"
+                result=0
+                sudo env TUNVLESS="$source/out/tunvless" DSYMEMPRE="$source/out/tests/dsymempre" \
+                  sh "$tests/desync-first.sh" > "results/desync-$label-$repetition.log" 2>&1 || result=$?
+                printf '%s %s %s\n' "$repetition" "$label" "$result" | tee -a results/desync-status.txt
+              done
+            done
+            ! grep -Eq '^[0-9]+ [^ ]+ [1-9][0-9]*$' results/desync-status.txt
+          elif [[ "$WORKLOAD" == desync ]]; then
             result=0
             for label in UPSTREAM CANDIDATE; do
               source="$RUNNER_TEMP/$label/src/tunvless"
