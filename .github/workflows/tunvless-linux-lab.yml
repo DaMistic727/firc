@@ -40,7 +40,7 @@ jobs:
           unzip -o "$ASSET" xray
       - name: Check out the pinned duplex candidate
         run: |
-          git worktree add --detach "$RUNNER_TEMP/duplex" 84643a46336d4eb4c2e769c2a03b848acccf84f3
+          git worktree add --detach "$RUNNER_TEMP/duplex" 718597e9da7f01298d010951a9962979711db993
           make -C "$RUNNER_TEMP/duplex/src/tunvless" fetch
       - id: build
         run: make -C "$RUNNER_TEMP/duplex/src/tunvless" -j"$(nproc)" CFLAGS_EXTRA=-Werror
