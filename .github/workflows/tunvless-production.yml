@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, checksum]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-admission, checksum]
         default: tcp
       routing:
         type: choice
@@ -97,7 +97,7 @@ jobs:
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
             ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
-            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall ]]; then
+            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall || "$WORKLOAD" == write-credit-admission ]]; then
               probe=src/tunvless/tests/bench/gso-stall-instrument.py
               python3 "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c"
               sha256sum "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c" >> results/variants.txt
@@ -168,6 +168,17 @@ jobs:
               "${seeded[@]}" "${offload[@]}" --workload https --flow encrypted \
                 --direction download --mib 12 --streams 1 4 --profile clean loss \
                 --repeat 4 --latency-samples 20 --output results/checksum-tcp || status=1
+              exit "$status"
+            elif [[ "$WORKLOAD" == write-credit-admission ]]; then
+              scenario=(--workload https --flow encrypted --direction duplex --mib 12
+                        --streams 1 4 --profile clean loss --repeat 2 --latency-samples 0
+                        --build-env upstream:STEER_TUN_STATS=1 --build-env candidate:STEER_TUN_STATS=1
+                        --build-env p0-queue:STEER_TUN_STATS=1)
+              status=0
+              "${seeded[@]}" "${scenario[@]}" --output results/admission-default || status=1
+              "${seeded[@]}" "${scenario[@]}" --output results/admission-64k \
+                --build-env upstream:STEER_TUN_RCVWND=65535 --build-env candidate:STEER_TUN_RCVWND=65535 \
+                --build-env p0-queue:STEER_TUN_RCVWND=65535 || status=1
               exit "$status"
             elif [[ "$WORKLOAD" == write-credit-bulk ]]; then
               "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
