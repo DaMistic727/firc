@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, desync-deadline, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-bulk-traced, write-credit-admission, write-credit-sock-chunk, checksum]
+        options: [tcp, udp, queue, short, window, desync, desync-first, desync-deadline, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-bulk-traced, write-credit-rx-probes, write-credit-admission, write-credit-sock-chunk, checksum]
         default: tcp
       routing:
         type: choice
@@ -104,7 +104,7 @@ jobs:
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
             ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
-            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall || "$WORKLOAD" == write-credit-admission || "$WORKLOAD" == write-credit-bulk-traced || "$WORKLOAD" == write-credit-sock-chunk ]]; then
+            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall || "$WORKLOAD" == write-credit-admission || "$WORKLOAD" == write-credit-bulk-traced || "$WORKLOAD" == write-credit-sock-chunk || "$WORKLOAD" == write-credit-rx-probes ]]; then
               probe=src/tunvless/tests/bench/gso-stall-instrument.py
               probe_options=()
               if [[ "$label" == CHUNK_PROBE ]]; then probe_options+=(--probe-full-record-read); fi
@@ -225,6 +225,11 @@ jobs:
                 --mib 12 --streams 4 --profile loss --repeat 4 --latency-samples 0 \
                 --build-env normal:STEER_TUN_STATS=1 --build-env full-record:STEER_TUN_STATS=1 \
                 --output results/write-credit-sock-chunk
+            elif [[ "$WORKLOAD" == write-credit-rx-probes ]]; then
+              "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
+                --mib 12 --streams 4 --profile loss --repeat 2 --latency-samples 0 \
+                --build-env upstream:STEER_TUN_STATS=1 --build-env candidate:STEER_TUN_STATS=1 \
+                --build-env p0-queue:STEER_TUN_STATS=1 --output results/write-credit-rx-probes
             elif [[ "$WORKLOAD" == write-credit-bulk-traced ]]; then
               "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
                 --mib 12 --streams 4 --profile loss --repeat 2 --latency-samples 0 --syscalls \

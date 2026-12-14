@@ -18,6 +18,7 @@ def replace(old, new):
 
 replace("static int g_stats;",
         """extern __thread uint64_t gso_tls_write_ns, gso_tls_write_max, gso_tls_write_calls;
+extern __thread uint64_t gso_tls_rx_poll, gso_tls_rx_ready;
 static int g_stats;""")
 replace("    uint64_t recv_ns, pkt_ns, tun_read_ns;",
         """    uint64_t recv_ns, pkt_ns, tun_read_ns;
@@ -25,13 +26,15 @@ replace("    uint64_t recv_ns, pkt_ns, tun_read_ns;",
     uint64_t stall_tun_batches, stall_tun_budget;
     uint64_t stall_ready_wakes, stall_upload_bytes;
     uint64_t stall_refused_bytes, stall_ahead_bytes, stall_repeat_bytes;
-    uint64_t stall_local_reads, stall_local_bytes, stall_local_empty;""")
+    uint64_t stall_local_reads, stall_local_bytes, stall_local_empty;
+    uint64_t stall_rx_poll, stall_rx_ready;""")
 replace('    memset(&g_st, 0, sizeof(g_st));',
         '''    fprintf(stderr, "tunvless[debug] gso-stall[%d]: window_ms=%.2f turns=%llu packets=%llu"
             " batches=%llu budget_hits=%llu tx_calls=%llu tx_wall_ms=%.2f"
             " ready_wakes=%llu upload_bytes=%llu"
             " refused_bytes=%llu ahead_bytes=%llu repeat_bytes=%llu"
             " local_reads=%llu local_bytes=%llu local_empty=%llu"
+            " stack_rx_poll=%llu stack_rx_ready=%llu tls_rx_poll=%llu tls_rx_ready=%llu"
             " tx_over_5ms=%llu tx_max_ms=%.2f client_write_ms=%.2f"
             " tls_write_calls=%llu tls_write_wall_ms=%.2f tls_write_max_ms=%.2f\\n",
             g_worker, (double)window_ns / 1e6, (unsigned long long)g_st.iters,
@@ -43,11 +46,14 @@ replace('    memset(&g_st, 0, sizeof(g_st));',
             (unsigned long long)g_st.stall_repeat_bytes,
             (unsigned long long)g_st.stall_local_reads, (unsigned long long)g_st.stall_local_bytes,
             (unsigned long long)g_st.stall_local_empty,
+            (unsigned long long)g_st.stall_rx_poll, (unsigned long long)g_st.stall_rx_ready,
+            (unsigned long long)gso_tls_rx_poll, (unsigned long long)gso_tls_rx_ready,
             (unsigned long long)g_st.stall_tx_slow,
             (double)g_st.stall_tx_max / 1e6, (double)g_st.tun_write_ns / 1e6,
             (unsigned long long)gso_tls_write_calls, (double)gso_tls_write_ns / 1e6,
             (double)gso_tls_write_max / 1e6);
     gso_tls_write_ns = gso_tls_write_max = gso_tls_write_calls = 0;
+    gso_tls_rx_poll = gso_tls_rx_ready = 0;
     memset(&g_st, 0, sizeof(g_st));''')
 replace('    int sr = g_dl->ops->send(g_dl->ctx, SESS(c), &c->key, c->is_udp, data, n);',
         '''    uint64_t start = g_stats ? now_ns() : 0;
@@ -98,6 +104,14 @@ if args.probe_full_record_read:
             """        long room = conn_room(c);
         size_t cap = c->sent_any && room == INT32_MAX ? 16384 : EARLY_CAP - c->early_n;
         if (cap > UP_MAX) cap = UP_MAX;""")
+replace("        if (poll(&sp, 1, 0) <= 0 || !(sp.revents & POLLIN)) return;",
+        """        int nready = poll(&sp, 1, 0);
+        int readable = nready > 0 && (sp.revents & POLLIN);
+        if (g_stats) {
+            g_st.stall_rx_poll++;
+            if (readable) g_st.stall_rx_ready++;
+        }
+        if (!readable) return;""")
 args.stack.write_text(source)
 
 
@@ -105,6 +119,7 @@ source = args.tls.read_text()
 replace("#include <errno.h>", "#include <errno.h>\n#include <time.h>")
 replace("static int send_all(struct tls13 *t, const unsigned char *d, size_t n) {",
         """__thread uint64_t gso_tls_write_ns, gso_tls_write_max, gso_tls_write_calls;
+__thread uint64_t gso_tls_rx_poll, gso_tls_rx_ready;
 
 static uint64_t gso_tls_now(void) {
     struct timespec ts;
@@ -122,4 +137,8 @@ replace("        ssize_t w = write(t->fd, d + sent, n - sent);",
         gso_tls_write_ns += elapsed;
         if (elapsed > gso_tls_write_max) gso_tls_write_max = elapsed;
         errno = write_errno;""")
+replace("        int pr = poll(&p, 1, 0);",
+        """        int pr = poll(&p, 1, 0);
+        gso_tls_rx_poll++;
+        if (pr > 0 && (p.revents & POLLIN)) gso_tls_rx_ready++;""")
 args.tls.write_text(source)
