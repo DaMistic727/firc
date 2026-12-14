@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-negative, vision-isolate, vision-layout]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout]
         default: tcp
       routing:
         type: choice
@@ -95,6 +95,11 @@ jobs:
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
             ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
+            if [[ "$WORKLOAD" == gso-stall ]]; then
+              probe=src/tunvless/tests/bench/gso-stall-instrument.py
+              python3 "$probe" "$source/src/tunnel/stack.c"
+              sha256sum "$probe" "$source/src/tunnel/stack.c" >> results/variants.txt
+            fi
             make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror
             printf '%s %s\n' "$label" "$sha" >> results/variants.txt
             sha256sum "$source/out/tunvless" >> results/variants.txt
@@ -153,6 +158,12 @@ jobs:
                     python3 src/tunvless/tests/bench/reality.py "${common[@]}"
                     --workload https --direction duplex --mib 24
                     --netem-pair-seed 441000)
+            if [[ "$WORKLOAD" == gso-stall ]]; then
+              "${seeded[@]}" --flow encrypted --streams 4 --profile loss --repeat 2 --mib 12 \
+                --latency-samples 40 --concurrent-probes --output results/gso-stall \
+                --build-env upstream:STEER_TUN_STATS=1 --build-env candidate:STEER_TUN_STATS=1
+              exit
+            fi
             if [[ "$WORKLOAD" == gso-negative ]]; then
               "${seeded[@]}" --flow encrypted --streams 4 --profile loss --repeat 6 \
                 --latency-samples 40 --concurrent-probes --output results/gso-negative \
@@ -223,10 +234,11 @@ jobs:
           fi
 
       - name: Save compact GSO diagnostic evidence
-        if: always() && inputs.workload == 'gso-latency'
+        if: always() && (inputs.workload == 'gso-latency' || inputs.workload == 'gso-stall')
         run: |
           python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
           from tarfile import open as tar_open
 
@@ -237,7 +249,8 @@ jobs:
               for path in sorted(root.rglob("*")):
                   if path.name in names and path.is_file():
                       archive.add(path, arcname=str(path.relative_to(root)))
-          expected = {"gso-latency": 12, "gso-turns": 4}
+          expected = ({"gso-stall": 4} if os.environ["WORKLOAD"] == "gso-stall"
+                      else {"gso-latency": 12, "gso-turns": 4})
           for phase, count in expected.items():
               data = root / phase / "results.jsonl"
               rows = data.read_text().splitlines()
@@ -253,18 +266,18 @@ jobs:
                   logs = folder / "tun.log"
                   selected["streams"] = json.loads(streams.read_text()) if streams.is_file() else []
                   selected["turns"] = [line for line in logs.read_text().splitlines()
-                                       if "tun-stats[" in line] if logs.is_file() else []
+                                       if "tun-stats[" in line or "gso-stall[" in line] if logs.is_file() else []
                   print("GSO_ROW", data.parent.name, json.dumps(selected), flush=True)
           PY
 
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.workload == 'gso-latency'
+        if: always() && (inputs.workload == 'gso-latency' || inputs.workload == 'gso-stall')
         with:
           name: gso-diag-${{ matrix.arch }}
           path: gso-diagnostics.tar.gz
 
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.workload != 'gso-latency'
+        if: always() && inputs.workload != 'gso-latency' && inputs.workload != 'gso-stall'
         with:
           name: p1-ab-${{ matrix.arch }}
           path: |
