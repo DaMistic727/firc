@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control]
         default: tcp
       routing:
         type: choice
@@ -25,6 +25,7 @@ env:
   ROUTING: ${{ inputs.routing }}
   QUEUE_BASE: cb23b1e4f0db0d9d43293cc17cb341b808731011
   VISION_OFF: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
+  WINDOW_BEFORE_QA: 4c399e66ef5ab6cdab565e98dcdfd09b4520cce6
 
 jobs:
   linux:
@@ -61,7 +62,7 @@ jobs:
           sudo modprobe sch_netem
 
       - name: Build tc with netem seed support
-        if: endsWith(inputs.workload, '-seeded') || startsWith(inputs.workload, 'gso-') || startsWith(inputs.workload, 'vision-')
+        if: endsWith(inputs.workload, '-seeded') || startsWith(inputs.workload, 'gso-') || startsWith(inputs.workload, 'vision-') || inputs.workload == 'window-ack-control'
         run: |
           sudo apt-get install -y --no-install-recommends bison flex
           cd "$RUNNER_TEMP"
@@ -89,6 +90,7 @@ jobs:
           labels=(UPSTREAM CANDIDATE)
           if [[ "$WORKLOAD" == queue ]]; then labels+=(QUEUE_BASE); fi
           if [[ "$WORKLOAD" == vision-layout ]]; then labels+=(VISION_OFF); fi
+          if [[ "$WORKLOAD" == window-ack-control ]]; then labels+=(WINDOW_BEFORE_QA); fi
           for label in "${labels[@]}"; do
             sha=${!label}
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
@@ -153,6 +155,13 @@ jobs:
                 2>&1 | tee "results/desync-$label.log" || result=1
             done
             exit "$result"
+          elif [[ "$WORKLOAD" == window-ack-control ]]; then
+            sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH" \
+              python3 src/tunvless/tests/bench/reality.py "${common[@]}" \
+              --build "before-qa=$RUNNER_TEMP/WINDOW_BEFORE_QA/src/tunvless/out/tunvless" \
+              --workload https --flow encrypted --direction duplex --mib 12 --streams 4 \
+              --profile loss --repeat 8 --latency-samples 30 --netem-pair-seed 441000 \
+              --output results/window-ack-control
           elif [[ "$WORKLOAD" == gso-* || "$WORKLOAD" == vision-* ]]; then
             seeded=(sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH"
                     python3 src/tunvless/tests/bench/reality.py "${common[@]}"
