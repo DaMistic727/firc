@@ -215,6 +215,42 @@ jobs:
               --syscalls --profile clean loss --output results/tcp
           fi
 
+      - name: Save compact GSO diagnostic evidence
+        if: always() && inputs.workload == 'gso-latency'
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from tarfile import open as tar_open
+
+          root = Path("results")
+          names = ("variants.txt", "results.jsonl", "failures.jsonl",
+                   "bulk-stream-times.json", "tun.log")
+          with tar_open("gso-diagnostics.tar.gz", "w:gz") as archive:
+              for path in sorted(root.rglob("*")):
+                  if path.name in names and path.is_file():
+                      archive.add(path, arcname=str(path.relative_to(root)))
+          for data in sorted(root.glob("*/results.jsonl")):
+              for line in data.read_text().splitlines():
+                  row = json.loads(line)
+                  keep = ("build", "repetition", "download_mbps", "cpu_seconds_per_gib",
+                          "host_busy_s", "latency_samples_s", "concurrent_requests")
+                  selected = {key: row.get(key) for key in keep}
+                  folder = data.parent / row["log_dir"]
+                  streams = folder / "bulk-stream-times.json"
+                  logs = folder / "tun.log"
+                  selected["streams"] = json.loads(streams.read_text()) if streams.is_file() else []
+                  selected["turns"] = [line for line in logs.read_text().splitlines()
+                                       if "tun-stats[" in line] if logs.is_file() else []
+                  print("GSO_ROW", data.parent.name, json.dumps(selected), flush=True)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.workload == 'gso-latency'
+        with:
+          name: gso-diag-${{ matrix.arch }}
+          path: gso-diagnostics.tar.gz
+
       - name: Make lab logs available to the artifact collector
         if: always()
         run: |
@@ -223,7 +259,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && inputs.workload != 'gso-latency'
         with:
           name: p1-ab-${{ matrix.arch }}
           path: |
