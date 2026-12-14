@@ -215,6 +215,13 @@ jobs:
               --syscalls --profile clean loss --output results/tcp
           fi
 
+      - name: Make lab logs available to the artifact collector
+        if: always()
+        run: |
+          if [ -d results ]; then
+            sudo find results -type d -exec chmod a+rx {} +
+          fi
+
       - name: Save compact GSO diagnostic evidence
         if: always() && inputs.workload == 'gso-latency'
         run: |
@@ -230,8 +237,13 @@ jobs:
               for path in sorted(root.rglob("*")):
                   if path.name in names and path.is_file():
                       archive.add(path, arcname=str(path.relative_to(root)))
-          for data in sorted(root.glob("*/results.jsonl")):
-              for line in data.read_text().splitlines():
+          expected = {"gso-latency": 12, "gso-turns": 4}
+          for phase, count in expected.items():
+              data = root / phase / "results.jsonl"
+              rows = data.read_text().splitlines()
+              if len(rows) != count:
+                  raise RuntimeError(f"{data}: expected {count} completed workloads, found {len(rows)}")
+              for line in rows:
                   row = json.loads(line)
                   keep = ("build", "repetition", "download_mbps", "cpu_seconds_per_gib",
                           "host_busy_s", "latency_samples_s", "concurrent_requests")
@@ -250,13 +262,6 @@ jobs:
         with:
           name: gso-diag-${{ matrix.arch }}
           path: gso-diagnostics.tar.gz
-
-      - name: Make lab logs available to the artifact collector
-        if: always()
-        run: |
-          if [ -d results ]; then
-            sudo find results -type d -exec chmod a+rx {} +
-          fi
 
       - uses: actions/upload-artifact@v4
         if: always() && inputs.workload != 'gso-latency'
