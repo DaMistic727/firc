@@ -460,25 +460,24 @@ int ip_parse(const unsigned char *p, size_t n, struct flow_key *k, size_t *paylo
  * they leave TUN, but the client's stack does. A wrong checksum means a silently dropped packet,
  * a connection that hangs without an error. */
 static uint32_t csum_add(const unsigned char *d, size_t n, uint32_t acc) {
-    /* Four-byte words rather than byte pairs: memcpy becomes one unaligned load and ntohl a byte
-     * swap (nothing on big-endian), leaving two additions per 4 bytes instead of four shifted
-     * loads. Every UDP packet to the client goes through here, and the whole stream when offload
-     * is off, which shows on a router CPU.
-     *
-     * The sum is THE SAME, not just equal after folding: the same 16-bit words are added, two per
-     * step, and uint32 cannot overflow (even 64 KB of data stays below 2^31), so even the raw acc
-     * matches a byte-pair loop bit for bit. */
+    /* Keep independent accumulators for the two words. memcpy also handles
+     * payloads that are unaligned on MIPS. Convert each word from network order
+     * before adding its halfwords, preserving the unfolded checksum. */
+    uint32_t other = 0;
     size_t i = 0;
-    for (; i + 4 <= n; i += 4) {
-        uint32_t w;
+    for (; i + 8 <= n; i += 8) {
+        uint32_t w, v;
         memcpy(&w, d + i, 4);
+        memcpy(&v, d + i + 4, 4);
         w = ntohl(w);
+        v = ntohl(v);
         acc += (w >> 16) + (w & 0xFFFF);
+        other += (v >> 16) + (v & 0xFFFF);
     }
     for (; i + 1 < n; i += 2)
         acc += ((uint32_t)d[i] << 8) | d[i + 1];
     if (n & 1) acc += (uint32_t)d[n - 1] << 8;
-    return acc;
+    return acc + other;
 }
 static uint16_t csum_fin(uint32_t acc) {
     while (acc >> 16) acc = (acc & 0xFFFF) + (acc >> 16);

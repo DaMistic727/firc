@@ -333,6 +333,17 @@ static int tun_available(void) {
 }
 
 int main(void) {
+    static unsigned char checksum_data[65535 + 7];
+    for (size_t i = 0; i < sizeof checksum_data; i++)
+        checksum_data[i] = (unsigned char)(i ^ (i >> 7));
+    const size_t lengths[] = {0, 1, 2, 3, 4, 6, 7, 8, 9, 15, 16, 17, 1361, 16384, 65534, 65535};
+    int checksum_ok = 1;
+    for (size_t off = 0; off < 8; off++)
+        for (size_t i = 0; i < sizeof lengths / sizeof lengths[0]; i++)
+            checksum_ok &= csum_add(checksum_data + off, lengths[i], 0xffff0011u) ==
+                           ref_sum(checksum_data + off, lengths[i], 0xffff0011u);
+    ok("checksum: unaligned, odd and maximum lengths match byte reference", checksum_ok);
+
     unsigned char a[2048], b[2048], c[2048];
     unsigned char got[65536];
     size_t got_n = 0;
