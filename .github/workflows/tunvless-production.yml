@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, desync-deadline, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-bulk-traced, write-credit-rx-probes, write-credit-admission, write-credit-sock-chunk, checksum]
+        options: [tcp, udp, queue, short, window, desync, desync-first, desync-deadline, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-bulk-traced, write-credit-rx-probes, write-credit-admission, write-credit-sock-chunk, write-credit-sock-rx-level, checksum]
         default: tcp
       routing:
         type: choice
@@ -24,7 +24,7 @@ env:
   WORKLOAD: ${{ inputs.workload }}
   ROUTING: ${{ inputs.routing }}
   QUEUE_BASE: cb23b1e4f0db0d9d43293cc17cb341b808731011
-  CHUNK_PROBE: ${{ inputs.candidate }}
+  SOCK_PROBE: ${{ inputs.candidate }}
   TIMER_BEFORE: e60bf0959544d40d1893ea525f64196e722398ab
   VISION_OFF: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
   WINDOW_BEFORE_QA: 4c399e66ef5ab6cdab565e98dcdfd09b4520cce6
@@ -90,8 +90,8 @@ jobs:
           make -C src/tunvless fetch
           mkdir results
           labels=(UPSTREAM CANDIDATE)
-          if [[ "$WORKLOAD" == write-credit-sock-chunk ]]; then
-            labels=(CANDIDATE CHUNK_PROBE)
+          if [[ "$WORKLOAD" == write-credit-sock-* ]]; then
+            labels=(CANDIDATE SOCK_PROBE)
           elif [[ "$WORKLOAD" == queue || "$WORKLOAD" == write-credit* ]]; then
             labels+=(QUEUE_BASE)
           fi
@@ -104,10 +104,16 @@ jobs:
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
             ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
-            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall || "$WORKLOAD" == write-credit-admission || "$WORKLOAD" == write-credit-bulk-traced || "$WORKLOAD" == write-credit-sock-chunk || "$WORKLOAD" == write-credit-rx-probes ]]; then
+            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall || "$WORKLOAD" == write-credit-admission || "$WORKLOAD" == write-credit-bulk-traced || "$WORKLOAD" == write-credit-sock-* || "$WORKLOAD" == write-credit-rx-probes ]]; then
               probe=src/tunvless/tests/bench/gso-stall-instrument.py
               probe_options=()
-              if [[ "$label" == CHUNK_PROBE ]]; then probe_options+=(--probe-full-record-read); fi
+              if [[ "$label" == SOCK_PROBE ]]; then
+                if [[ "$WORKLOAD" == write-credit-sock-rx-level ]]; then
+                  probe_options+=(--probe-kernel-rx-level)
+                else
+                  probe_options+=(--probe-full-record-read)
+                fi
+              fi
               python3 "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c" "${probe_options[@]}"
               sha256sum "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c" >> results/variants.txt
             fi
@@ -123,9 +129,9 @@ jobs:
                   --build "candidate=$RUNNER_TEMP/CANDIDATE/src/tunvless/out/tunvless"
                   --routing "$ROUTING" --fresh-timing --cgroup-root /sys/fs/cgroup
                   --xray ./xray --timeout 90 --keep-going)
-          if [[ "$WORKLOAD" == write-credit-sock-chunk ]]; then
+          if [[ "$WORKLOAD" == write-credit-sock-* ]]; then
             common=(--build "normal=$RUNNER_TEMP/CANDIDATE/src/tunvless/out/tunvless"
-                    --build "full-record=$RUNNER_TEMP/CHUNK_PROBE/src/tunvless/out/tunvless"
+                    --build "sock-probe=$RUNNER_TEMP/SOCK_PROBE/src/tunvless/out/tunvless"
                     "${common[@]:4}")
           elif [[ "$WORKLOAD" == queue || "$WORKLOAD" == write-credit* ]]; then
             common+=(--build "p0-queue=$RUNNER_TEMP/QUEUE_BASE/src/tunvless/out/tunvless")
@@ -219,12 +225,12 @@ jobs:
                 --build-env upstream:STEER_TUN_RCVWND=65535 --build-env candidate:STEER_TUN_RCVWND=65535 \
                 --build-env p0-queue:STEER_TUN_RCVWND=65535 || status=1
               exit "$status"
-            elif [[ "$WORKLOAD" == write-credit-sock-chunk ]]; then
+            elif [[ "$WORKLOAD" == write-credit-sock-* ]]; then
               [[ "$ROUTING" == kernel ]]
               "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
                 --mib 12 --streams 4 --profile loss --repeat 4 --latency-samples 0 \
-                --build-env normal:STEER_TUN_STATS=1 --build-env full-record:STEER_TUN_STATS=1 \
-                --output results/write-credit-sock-chunk
+                --build-env normal:STEER_TUN_STATS=1 --build-env sock-probe:STEER_TUN_STATS=1 \
+                --output "results/$WORKLOAD"
             elif [[ "$WORKLOAD" == write-credit-rx-probes ]]; then
               "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
                 --mib 12 --streams 4 --profile loss --repeat 2 --latency-samples 0 \

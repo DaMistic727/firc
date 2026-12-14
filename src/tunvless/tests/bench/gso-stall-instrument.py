@@ -7,6 +7,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("stack", type=Path)
 parser.add_argument("tls", type=Path)
 parser.add_argument("--probe-full-record-read", action="store_true")
+parser.add_argument("--probe-kernel-rx-level", action="store_true")
 args = parser.parse_args()
 source = args.stack.read_text()
 
@@ -104,6 +105,13 @@ if args.probe_full_record_read:
             """        long room = conn_room(c);
         size_t cap = c->sent_any && room == INT32_MAX ? 16384 : EARLY_CAP - c->early_n;
         if (cap > UP_MAX) cap = UP_MAX;""")
+if args.probe_kernel_rx_level:
+    replace("""        if (d->has_data(s)) continue;
+        if (c->mux) return;""",
+            """        if (d->has_data(s)) continue;
+        if (c->mux) return;
+        if (c->sock && !c->is_udp &&
+            (c->fm_wait == WAIT_WIRE_TAIL || conn_room(c) == INT32_MAX)) return;""")
 replace("        if (poll(&sp, 1, 0) <= 0 || !(sp.revents & POLLIN)) return;",
         """        int nready = poll(&sp, 1, 0);
         int readable = nready > 0 && (sp.revents & POLLIN);
