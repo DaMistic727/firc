@@ -5,6 +5,7 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("stack", type=Path)
+parser.add_argument("tls", type=Path)
 args = parser.parse_args()
 source = args.stack.read_text()
 
@@ -14,6 +15,9 @@ def replace(old, new):
         raise ValueError(f"{args.stack}: expected one occurrence of {old!r}")
     source = source.replace(old, new, 1)
 
+replace("static int g_stats;",
+        """extern __thread uint64_t gso_tls_write_ns, gso_tls_write_max, gso_tls_write_calls;
+static int g_stats;""")
 replace("    uint64_t recv_ns, pkt_ns, tun_read_ns;",
         """    uint64_t recv_ns, pkt_ns, tun_read_ns;
     uint64_t stall_tx_ns, stall_tx_max, stall_tx_calls, stall_tx_slow;
@@ -21,12 +25,16 @@ replace("    uint64_t recv_ns, pkt_ns, tun_read_ns;",
 replace('    memset(&g_st, 0, sizeof(g_st));',
         '''    fprintf(stderr, "tunvless[debug] gso-stall[%d]: window_ms=%.2f turns=%llu packets=%llu"
             " batches=%llu budget_hits=%llu tx_calls=%llu tx_wall_ms=%.2f"
-            " tx_over_5ms=%llu tx_max_ms=%.2f client_write_ms=%.2f\\n",
+            " tx_over_5ms=%llu tx_max_ms=%.2f client_write_ms=%.2f"
+            " tls_write_calls=%llu tls_write_wall_ms=%.2f tls_write_max_ms=%.2f\\n",
             g_worker, (double)window_ns / 1e6, (unsigned long long)g_st.iters,
             (unsigned long long)g_st.tun_reads, (unsigned long long)g_st.stall_tun_batches,
             (unsigned long long)g_st.stall_tun_budget, (unsigned long long)g_st.stall_tx_calls,
             (double)g_st.stall_tx_ns / 1e6, (unsigned long long)g_st.stall_tx_slow,
-            (double)g_st.stall_tx_max / 1e6, (double)g_st.tun_write_ns / 1e6);
+            (double)g_st.stall_tx_max / 1e6, (double)g_st.tun_write_ns / 1e6,
+            (unsigned long long)gso_tls_write_calls, (double)gso_tls_write_ns / 1e6,
+            (double)gso_tls_write_max / 1e6);
+    gso_tls_write_ns = gso_tls_write_max = gso_tls_write_calls = 0;
     memset(&g_st, 0, sizeof(g_st));''')
 replace('    int sr = g_dl->ops->send(g_dl->ctx, SESS(c), &c->key, c->is_udp, data, n);',
         '''    uint64_t start = g_stats ? now_ns() : 0;
@@ -45,3 +53,27 @@ replace('        g_tun_backlog = k == TUN_DRAIN_MAX;',
             if (g_tun_backlog) g_st.stall_tun_budget++;
         }''')
 args.stack.write_text(source)
+
+
+source = args.tls.read_text()
+replace("#include <errno.h>", "#include <errno.h>\n#include <time.h>")
+replace("static int send_all(struct tls13 *t, const unsigned char *d, size_t n) {",
+        """__thread uint64_t gso_tls_write_ns, gso_tls_write_max, gso_tls_write_calls;
+
+static uint64_t gso_tls_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static int send_all(struct tls13 *t, const unsigned char *d, size_t n) {""")
+replace("        ssize_t w = write(t->fd, d + sent, n - sent);",
+        """        uint64_t before = gso_tls_now();
+        ssize_t w = write(t->fd, d + sent, n - sent);
+        int write_errno = errno;
+        uint64_t elapsed = gso_tls_now() - before;
+        gso_tls_write_calls++;
+        gso_tls_write_ns += elapsed;
+        if (elapsed > gso_tls_write_max) gso_tls_write_max = elapsed;
+        errno = write_errno;""")
+args.tls.write_text(source)

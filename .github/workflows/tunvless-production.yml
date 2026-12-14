@@ -99,8 +99,8 @@ jobs:
             ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
             if [[ "$WORKLOAD" == gso-stall ]]; then
               probe=src/tunvless/tests/bench/gso-stall-instrument.py
-              python3 "$probe" "$source/src/tunnel/stack.c"
-              sha256sum "$probe" "$source/src/tunnel/stack.c" >> results/variants.txt
+              python3 "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c"
+              sha256sum "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c" >> results/variants.txt
             fi
             make -C "$source" -j"$(nproc)" CFLAGS_EXTRA=-Werror
             printf '%s %s\n' "$label" "$sha" >> results/variants.txt
