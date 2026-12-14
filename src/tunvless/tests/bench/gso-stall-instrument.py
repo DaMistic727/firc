@@ -21,16 +21,20 @@ static int g_stats;""")
 replace("    uint64_t recv_ns, pkt_ns, tun_read_ns;",
         """    uint64_t recv_ns, pkt_ns, tun_read_ns;
     uint64_t stall_tx_ns, stall_tx_max, stall_tx_calls, stall_tx_slow;
-    uint64_t stall_tun_batches, stall_tun_budget;""")
+    uint64_t stall_tun_batches, stall_tun_budget;
+    uint64_t stall_ready_wakes, stall_upload_bytes;""")
 replace('    memset(&g_st, 0, sizeof(g_st));',
         '''    fprintf(stderr, "tunvless[debug] gso-stall[%d]: window_ms=%.2f turns=%llu packets=%llu"
             " batches=%llu budget_hits=%llu tx_calls=%llu tx_wall_ms=%.2f"
+            " ready_wakes=%llu upload_bytes=%llu"
             " tx_over_5ms=%llu tx_max_ms=%.2f client_write_ms=%.2f"
             " tls_write_calls=%llu tls_write_wall_ms=%.2f tls_write_max_ms=%.2f\\n",
             g_worker, (double)window_ns / 1e6, (unsigned long long)g_st.iters,
             (unsigned long long)g_st.tun_reads, (unsigned long long)g_st.stall_tun_batches,
             (unsigned long long)g_st.stall_tun_budget, (unsigned long long)g_st.stall_tx_calls,
-            (double)g_st.stall_tx_ns / 1e6, (unsigned long long)g_st.stall_tx_slow,
+            (double)g_st.stall_tx_ns / 1e6,
+            (unsigned long long)g_st.stall_ready_wakes, (unsigned long long)g_st.stall_upload_bytes,
+            (unsigned long long)g_st.stall_tx_slow,
             (double)g_st.stall_tx_max / 1e6, (double)g_st.tun_write_ns / 1e6,
             (unsigned long long)gso_tls_write_calls, (double)gso_tls_write_ns / 1e6,
             (double)gso_tls_write_max / 1e6);
@@ -42,6 +46,7 @@ replace('    int sr = g_dl->ops->send(g_dl->ctx, SESS(c), &c->key, c->is_udp, da
     if (g_stats) {
         uint64_t elapsed = now_ns() - start;
         g_st.stall_tx_calls++;
+        if (sr == SEND_OK || sr == SEND_REDIAL_TAKEN) g_st.stall_upload_bytes += n;
         g_st.stall_tx_ns += elapsed;
         if (elapsed > g_st.stall_tx_max) g_st.stall_tx_max = elapsed;
         if (elapsed >= 5000000) g_st.stall_tx_slow++;
@@ -52,6 +57,9 @@ replace('        g_tun_backlog = k == TUN_DRAIN_MAX;',
             g_st.stall_tun_batches++;
             if (g_tun_backlog) g_st.stall_tun_budget++;
         }''')
+replace("    int r = epoll_wait(L->ep, L->evs, EVS_MAX, wait_ms);",
+        """    int r = epoll_wait(L->ep, L->evs, EVS_MAX, wait_ms);
+    if (g_stats && r > 0) g_st.stall_ready_wakes++;""")
 args.stack.write_text(source)
 
 

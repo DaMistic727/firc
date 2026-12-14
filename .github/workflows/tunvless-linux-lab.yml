@@ -1,6 +1,10 @@
 name: tunvless P1 native duplex comparison
 on:
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full production candidate SHA
+        required: true
 permissions:
   contents: read
 
@@ -13,7 +17,7 @@ jobs:
         candidate:
           - 424461c1606d60e802f41e719d76be9e5d1bff8c
           - cb23b1e4f0db0d9d43293cc17cb341b808731011
-          - 299959fba9105bf6d4fb7839d070c534d610f805
+          - ${{ inputs.candidate }}
         include:
           - runner: ubuntu-24.04
             arch: x64
@@ -43,6 +47,7 @@ jobs:
           unzip -o "$ASSET" xray
       - name: Check out the pinned duplex candidate
         run: |
+          [[ "${{ inputs.candidate }}" =~ ^[0-9a-f]{40}$ ]]
           git worktree add --detach "$RUNNER_TEMP/duplex" "${{ matrix.candidate }}"
           make -C "$RUNNER_TEMP/duplex/src/tunvless" fetch
       - id: build

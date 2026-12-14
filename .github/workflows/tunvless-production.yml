@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, checksum]
         default: tcp
       routing:
         type: choice
@@ -88,7 +88,7 @@ jobs:
           make -C src/tunvless fetch
           mkdir results
           labels=(UPSTREAM CANDIDATE)
-          if [[ "$WORKLOAD" == queue ]]; then labels+=(QUEUE_BASE); fi
+          if [[ "$WORKLOAD" == queue || "$WORKLOAD" == write-credit* ]]; then labels+=(QUEUE_BASE); fi
           if [[ "$WORKLOAD" == vision-layout ]]; then labels+=(VISION_OFF); fi
           if [[ "$WORKLOAD" == window-ack-control ]]; then labels+=(WINDOW_BEFORE_QA); fi
           for label in "${labels[@]}"; do
@@ -97,7 +97,7 @@ jobs:
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
             ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
-            if [[ "$WORKLOAD" == gso-stall ]]; then
+            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall ]]; then
               probe=src/tunvless/tests/bench/gso-stall-instrument.py
               python3 "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c"
               sha256sum "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c" >> results/variants.txt
@@ -114,7 +114,7 @@ jobs:
                   --build "candidate=$RUNNER_TEMP/CANDIDATE/src/tunvless/out/tunvless"
                   --routing "$ROUTING" --fresh-timing --cgroup-root /sys/fs/cgroup
                   --xray ./xray --timeout 90 --keep-going)
-          if [[ "$WORKLOAD" == queue ]]; then
+          if [[ "$WORKLOAD" == queue || "$WORKLOAD" == write-credit* ]]; then
             common+=(--build "p0-queue=$RUNNER_TEMP/QUEUE_BASE/src/tunvless/out/tunvless")
           fi
           bench=(sudo python3 src/tunvless/tests/bench/reality.py "${common[@]}")
@@ -155,6 +155,29 @@ jobs:
                 2>&1 | tee "results/desync-$label.log" || result=1
             done
             exit "$result"
+          elif [[ "$WORKLOAD" == write-credit* || "$WORKLOAD" == checksum ]]; then
+            seeded=(sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH"
+                    python3 src/tunvless/tests/bench/reality.py "${common[@]}"
+                    --netem-pair-seed 441000)
+            if [[ "$WORKLOAD" == checksum ]]; then
+              offload=(--build-env upstream:STEER_TUN_NOGSO=1 --build-env candidate:STEER_TUN_NOGSO=1)
+              "${seeded[@]}" "${offload[@]}" --workload iperf --iperf-udp-rate 40M \
+                --flow encrypted --direction download --duration 6 --streams 1 4 \
+                --profile clean loss --repeat 4 --latency-samples 0 --output results/checksum-udp
+              "${seeded[@]}" "${offload[@]}" --workload https --flow encrypted \
+                --direction download --mib 12 --streams 1 4 --profile clean loss \
+                --repeat 4 --latency-samples 20 --output results/checksum-tcp
+            elif [[ "$WORKLOAD" == write-credit-stall ]]; then
+              "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
+                --mib 12 --streams 4 --profile loss --repeat 2 --concurrent-probes \
+                --latency-samples 30 --syscalls --output results/write-credit-stall \
+                --build-env upstream:STEER_TUN_STATS=1 --build-env candidate:STEER_TUN_STATS=1 \
+                --build-env p0-queue:STEER_TUN_STATS=1
+            else
+              "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
+                --mib 12 --streams 1 4 --profile clean loss --repeat 3 --concurrent-probes \
+                --latency-samples 30 --output results/write-credit
+            fi
           elif [[ "$WORKLOAD" == window-ack-control ]]; then
             sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH" \
               python3 src/tunvless/tests/bench/reality.py "${common[@]}" \
@@ -218,7 +241,7 @@ jobs:
             "${bench[@]}" --workload iperf --iperf-udp-rate 20M --iperf-duplex split \
               --flow encrypted vision --direction download duplex --duration 6 --latency-samples 10 \
               --streams 1 4 --repeat 3 --syscalls --profile clean loss --output results/udp
-          elif [[ "$WORKLOAD" == queue ]]; then
+          elif [[ "$WORKLOAD" == queue || "$WORKLOAD" == write-credit* ]]; then
             "${bench[@]}" --workload https --flow vision --direction duplex \
               --streams 4 --mib 12 --idle 0 16 --repeat 3 --latency-samples 10 \
               --syscalls --profile clean loss --output results/queue
