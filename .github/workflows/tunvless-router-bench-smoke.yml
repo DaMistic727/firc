@@ -1,6 +1,8 @@
 name: tunvless router collector smoke
 
 on:
+  push:
+    branches: [perf/tunvless-router-bench]
   workflow_dispatch:
 
 permissions:
