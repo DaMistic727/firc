@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-negative, vision-isolate]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-negative, vision-isolate, vision-layout]
         default: tcp
       routing:
         type: choice
@@ -24,6 +24,7 @@ env:
   WORKLOAD: ${{ inputs.workload }}
   ROUTING: ${{ inputs.routing }}
   QUEUE_BASE: cb23b1e4f0db0d9d43293cc17cb341b808731011
+  VISION_OFF: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
 
 jobs:
   linux:
@@ -60,7 +61,7 @@ jobs:
           sudo modprobe sch_netem
 
       - name: Build tc with netem seed support
-        if: endsWith(inputs.workload, '-seeded') || startsWith(inputs.workload, 'gso-') || inputs.workload == 'vision-isolate'
+        if: endsWith(inputs.workload, '-seeded') || startsWith(inputs.workload, 'gso-') || startsWith(inputs.workload, 'vision-')
         run: |
           sudo apt-get install -y --no-install-recommends bison flex
           cd "$RUNNER_TEMP"
@@ -87,6 +88,7 @@ jobs:
           mkdir results
           labels=(UPSTREAM CANDIDATE)
           if [[ "$WORKLOAD" == queue ]]; then labels+=(QUEUE_BASE); fi
+          if [[ "$WORKLOAD" == vision-layout ]]; then labels+=(VISION_OFF); fi
           for label in "${labels[@]}"; do
             sha=${!label}
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
@@ -146,7 +148,7 @@ jobs:
                 2>&1 | tee "results/desync-$label.log" || result=1
             done
             exit "$result"
-          elif [[ "$WORKLOAD" == gso-* || "$WORKLOAD" == vision-isolate ]]; then
+          elif [[ "$WORKLOAD" == gso-* || "$WORKLOAD" == vision-* ]]; then
             seeded=(sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH"
                     python3 src/tunvless/tests/bench/reality.py "${common[@]}"
                     --workload https --direction duplex --mib 24
@@ -165,6 +167,13 @@ jobs:
               "${seeded[@]}" "${scenario[@]}" --repeat 2 --output results/gso-turns \
                 --build-env upstream:STEER_TUN_STATS=1 --build-env candidate:STEER_TUN_STATS=1 || status=1
               exit "$status"
+            fi
+            if [[ "$WORKLOAD" == vision-layout ]]; then
+              "${seeded[@]}" --flow vision --streams 4 --profile loss --repeat 8 \
+                --build "vision-off=$RUNNER_TEMP/VISION_OFF/src/tunvless/out/tunvless" \
+                --build-env vision-off:STEER_VISION_SPLICE=0 \
+                --latency-samples 0 --output results/vision-layout
+              exit
             fi
             "${seeded[@]}" --flow vision --streams 1 4 --profile clean loss --repeat 4 \
               --build "splice-on=$RUNNER_TEMP/CANDIDATE/src/tunvless/out/tunvless" \
