@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, checksum]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, checksum]
         default: tcp
       routing:
         type: choice
@@ -169,6 +169,10 @@ jobs:
                 --direction download --mib 12 --streams 1 4 --profile clean loss \
                 --repeat 4 --latency-samples 20 --output results/checksum-tcp || status=1
               exit "$status"
+            elif [[ "$WORKLOAD" == write-credit-bulk ]]; then
+              "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
+                --mib 12 --streams 4 --profile loss --repeat 4 --latency-samples 0 \
+                --output results/write-credit-bulk
             elif [[ "$WORKLOAD" == write-credit-stall ]]; then
               "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
                 --mib 12 --streams 4 --profile loss --repeat 2 --concurrent-probes \
