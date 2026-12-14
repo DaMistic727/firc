@@ -1,0 +1,71 @@
+name: tunvless two-lane checksum research
+
+on:
+  push:
+    branches: [perf/tunvless-checksum-lab]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            kind: mips
+          - runner: ubuntu-24.04-arm
+            kind: arm64
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cross compilers and QEMU
+        if: matrix.kind == 'mips'
+        run: |
+          apt_options=(-o Acquire::http::Timeout=15 -o Acquire::Retries=1
+                       -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                       -o Dir::Etc::sourceparts=-)
+          sudo timeout 90s apt-get "${apt_options[@]}" update
+          sudo timeout 120s apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            qemu-user gcc-mips-linux-gnu gcc-mipsel-linux-gnu \
+            libc6-dev-mips-cross libc6-dev-mipsel-cross
+      - name: Check checksum equivalence and inspect generated instructions
+        env:
+          KIND: ${{ matrix.kind }}
+        working-directory: src/tunvless
+        run: |
+          mkdir -p checksum-results
+          fixture=tests/bench/checksum
+          python3 "$fixture/build-reference.py" src/tunnel/tun.c checksum-results/reference.c
+          if [[ "$KIND" == mips ]]; then
+            targets=(mips mipsel)
+          else
+            targets=(arm64)
+          fi
+          for target in "${targets[@]}"; do
+            cc=cc
+            flags=()
+            execute=()
+            if [[ "$target" == mips* ]]; then
+              cc="$target-linux-gnu-gcc"
+              flags=(-march=mips32r2 -mabi=32 -static)
+              execute=("qemu-$target")
+            fi
+            "$cc" --version | head -1
+            for source in checksum-results/reference.c "$fixture/two-lanes.c"; do
+              "$cc" "${flags[@]}" -O2 -Wall -Wextra -Werror -S "$source" \
+                -o "checksum-results/$target-$(basename "$source" .c).s"
+            done
+            "$cc" "${flags[@]}" -O2 -Wall -Wextra -Werror checksum-results/reference.c \
+              "$fixture/two-lanes.c" "$fixture/driver.c" -o "/tmp/compare-checksum-$target"
+            "${execute[@]}" "/tmp/compare-checksum-$target" --check-only | tee "checksum-results/$target-check.txt"
+            if [[ "$target" == arm64 ]]; then
+              "/tmp/compare-checksum-$target" | tee checksum-results/arm64-timing.txt
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checksum-${{ matrix.kind }}
+          path: src/tunvless/checksum-results
