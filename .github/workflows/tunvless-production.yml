@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, vision-isolate]
         default: tcp
       routing:
         type: choice
@@ -60,7 +60,7 @@ jobs:
           sudo modprobe sch_netem
 
       - name: Build tc with netem seed support
-        if: endsWith(inputs.workload, '-seeded')
+        if: endsWith(inputs.workload, '-seeded') || inputs.workload == 'gso-latency' || inputs.workload == 'vision-isolate'
         run: |
           sudo apt-get install -y --no-install-recommends bison flex
           cd "$RUNNER_TEMP"
@@ -146,6 +146,26 @@ jobs:
                 2>&1 | tee "results/desync-$label.log" || result=1
             done
             exit "$result"
+          elif [[ "$WORKLOAD" == gso-latency || "$WORKLOAD" == vision-isolate ]]; then
+            seeded=(sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH"
+                    python3 src/tunvless/tests/bench/reality.py "${common[@]}"
+                    --workload https --direction duplex --mib 24
+                    --netem-pair-seed 441000)
+            if [[ "$WORKLOAD" == gso-latency ]]; then
+              scenario=(--flow encrypted --streams 4 --profile loss
+                        --latency-samples 40 --concurrent-probes)
+              status=0
+              "${seeded[@]}" "${scenario[@]}" --repeat 6 --output results/gso-latency || status=1
+              "${seeded[@]}" "${scenario[@]}" --repeat 2 --output results/gso-turns \
+                --build-env upstream:STEER_TUN_STATS=1 --build-env candidate:STEER_TUN_STATS=1 || status=1
+              exit "$status"
+            fi
+            "${seeded[@]}" --flow vision --streams 1 4 --profile clean loss --repeat 4 \
+              --build "splice-on=$RUNNER_TEMP/CANDIDATE/src/tunvless/out/tunvless" \
+              --build-env candidate:STEER_VISION_SPLICE=0 \
+              --build-env splice-on:STEER_VISION_SPLICE=1 \
+              --build-env splice-on:STEER_VISION_SPLICE_STATS=1 \
+              --latency-samples 0 --output results/vision-isolate
           elif [[ "$WORKLOAD" == *-seeded ]]; then
             seeded=(sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH"
                     python3 src/tunvless/tests/bench/reality.py "${common[@]}"

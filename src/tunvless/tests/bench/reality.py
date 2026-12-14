@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from threading import Event
 import time
 import uuid
 
@@ -28,7 +29,7 @@ MASK = "mask.firc.test"
 SID = "0123456789abcdef"
 PORT = 18443
 REDIR = 3600
-EXPERIMENT_OPTIONS = ("STEER_VISION_SPLICE", "STEER_KERNEL_TCP_WORKERS", "STEER_VISION_SPLICE_STATS")
+EXPERIMENT_OPTIONS = ("STEER_VISION_SPLICE", "STEER_KERNEL_TCP_WORKERS", "STEER_VISION_SPLICE_STATS", "STEER_TUN_STATS")
 IPERF_PORT = 5201
 IPERF_DOWNLOAD_PORT = 5202
 BENCH = Path(__file__).resolve().parent
@@ -393,7 +394,26 @@ table ip bench {{
             result = list(pool.map(lambda item: self.https(size, item[1], body, folder / f"reply-{item[0]}"
                                                            if item[1] == "upload" else None, rate),
                                    enumerate(jobs)))
+        if getattr(self.args, "concurrent_probes", False) and body == self.body:
+            (folder / "bulk-stream-times.json").write_text(json.dumps([
+                {"direction": direction, "bytes": up + down, "seconds": seconds}
+                for direction, (up, down, seconds) in zip(jobs, result)
+            ]))
         return sum(r[0] for r in result), sum(r[1] for r in result)
+
+    def concurrent_requests(self, stopped):
+        observations = []
+        while not stopped.is_set():
+            started = time.monotonic()
+            error = None
+            try:
+                duration = self.https(1, "download")[2]
+            except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                duration = None
+                error = str(exc)
+            observations.append((started, time.monotonic(), duration, error))
+            stopped.wait(0.025)
+        return observations
 
     def short_requests(self, count, streams):
         with ThreadPoolExecutor(max_workers=streams) as pool:
@@ -526,11 +546,27 @@ table ip bench {{
             redirect_before = self.redirected() if routing == "kernel" else {}
             before = snapshot(pids)
             probe = ResourceSampler(self.cgroup, pids) if self.cgroup is not None else nullcontext()
-            with probe as sampler:
-                started = time.monotonic()
-                up, down, samples = self.workload(workload, direction, streams, folder)
-                elapsed = time.monotonic() - started
-            after = snapshot(pids)
+            with ExitStack() as overlap:
+                stopped = Event()
+                pending = None
+                if getattr(self.args, "concurrent_probes", False):
+                    pool = overlap.enter_context(ThreadPoolExecutor(max_workers=1))
+                    overlap.callback(stopped.set)
+                    pending = pool.submit(self.concurrent_requests, stopped)
+                with probe as sampler:
+                    started = time.monotonic()
+                    up, down, samples = self.workload(workload, direction, streams, folder)
+                    ended = time.monotonic()
+                    elapsed = ended - started
+                stopped.set()
+                after = snapshot(pids)
+            concurrent = None
+            if pending:
+                concurrent = [
+                    {"offset_s": start - started, "elapsed_s": duration, "error": error}
+                    for start, finish, duration, error in pending.result()
+                    if start >= started and finish <= ended
+                ]
             if idle and holder.poll() is not None:
                 raise RuntimeError(f"idle holder exited during workload, see {held}")
             net_after = self.network_counters()
@@ -603,7 +639,7 @@ table ip bench {{
                           latency_scope="during-short-workload" if workload == "short" else "after-bulk",
                           expected_path="vision-inner-tls" if flow == "vision" and workload != "iperf"
                           else "reality-encrypted",
-                          latency_samples_s=samples, log_dir=folder.name,
+                          latency_samples_s=samples, concurrent_requests=concurrent, log_dir=folder.name,
                           resource_samples=sampler.result() if sampler else None)
         with (self.folder / "results.jsonl").open("a") as file:
             file.write(json.dumps(result) + "\n")
@@ -652,6 +688,8 @@ def cli(lab_type=Lab):
     p.add_argument("--repeat", type=positive, default=3)
     p.add_argument("--requests", type=positive, default=200, help="requests in short-connection test")
     p.add_argument("--latency-samples", type=int, default=100, help="HTTPS samples after bulk, 0 disables")
+    p.add_argument("--concurrent-probes", action="store_true",
+                   help="collect short HTTPS requests completed entirely during bulk HTTPS")
     p.add_argument("--timeout", type=positive, default=300)
     p.add_argument("--keep-going", action="store_true", help="retain failed cases and run remaining trials")
     p.add_argument("--netem-pair-seed", type=positive, help="seed fresh loss streams per repetition")
@@ -659,6 +697,8 @@ def cli(lab_type=Lab):
     p.add_argument("--iperf-udp-rate", help="iperf3 UDP target bitrate per stream (TUN only)")
     p.add_argument("--iperf-tcp-window", help="iperf3 TCP socket buffer size (TUN only)")
     args = p.parse_args()
+    if args.concurrent_probes and args.workload != ["https"]:
+        p.error("concurrent latency probes require --workload https")
     if args.iperf_udp_rate and args.iperf_tcp_window:
         p.error("choose either UDP or a TCP socket buffer size")
     if (args.iperf_udp_rate or args.iperf_tcp_window) and (args.routing != ["tun"] or args.workload != ["iperf"]):
