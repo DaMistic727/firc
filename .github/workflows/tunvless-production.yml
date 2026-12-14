@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, vision-isolate]
+        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-negative, vision-isolate]
         default: tcp
       routing:
         type: choice
@@ -60,7 +60,7 @@ jobs:
           sudo modprobe sch_netem
 
       - name: Build tc with netem seed support
-        if: endsWith(inputs.workload, '-seeded') || inputs.workload == 'gso-latency' || inputs.workload == 'vision-isolate'
+        if: endsWith(inputs.workload, '-seeded') || startsWith(inputs.workload, 'gso-') || inputs.workload == 'vision-isolate'
         run: |
           sudo apt-get install -y --no-install-recommends bison flex
           cd "$RUNNER_TEMP"
@@ -146,11 +146,17 @@ jobs:
                 2>&1 | tee "results/desync-$label.log" || result=1
             done
             exit "$result"
-          elif [[ "$WORKLOAD" == gso-latency || "$WORKLOAD" == vision-isolate ]]; then
+          elif [[ "$WORKLOAD" == gso-* || "$WORKLOAD" == vision-isolate ]]; then
             seeded=(sudo env "PATH=$RUNNER_TEMP/iproute2-6.6.0/tc:$PATH"
                     python3 src/tunvless/tests/bench/reality.py "${common[@]}"
                     --workload https --direction duplex --mib 24
                     --netem-pair-seed 441000)
+            if [[ "$WORKLOAD" == gso-negative ]]; then
+              "${seeded[@]}" --flow encrypted --streams 4 --profile loss --repeat 6 \
+                --latency-samples 40 --concurrent-probes --output results/gso-negative \
+                --build-env upstream:STEER_TUN_NORXGSO=1 --build-env candidate:STEER_TUN_NORXGSO=1
+              exit
+            fi
             if [[ "$WORKLOAD" == gso-latency ]]; then
               scenario=(--flow encrypted --streams 4 --profile loss
                         --latency-samples 40 --concurrent-probes)

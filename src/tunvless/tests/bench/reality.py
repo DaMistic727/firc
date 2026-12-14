@@ -29,7 +29,8 @@ MASK = "mask.firc.test"
 SID = "0123456789abcdef"
 PORT = 18443
 REDIR = 3600
-EXPERIMENT_OPTIONS = ("STEER_VISION_SPLICE", "STEER_KERNEL_TCP_WORKERS", "STEER_VISION_SPLICE_STATS", "STEER_TUN_STATS")
+EXPERIMENT_OPTIONS = ("STEER_VISION_SPLICE", "STEER_KERNEL_TCP_WORKERS",
+                      "STEER_VISION_SPLICE_STATS", "STEER_TUN_STATS", "STEER_TUN_NORXGSO")
 IPERF_PORT = 5201
 IPERF_DOWNLOAD_PORT = 5202
 BENCH = Path(__file__).resolve().parent
@@ -585,8 +586,11 @@ table ip bench {{
                     # iperf3 opens one control connection per client.
                     expected += 2 if direction == "duplex" and self.args.iperf_duplex == "split" else 1
                 self.check_redirects(redirect_chains, expected, workers)
+            after_latency = None
             if samples is None and self.args.latency_samples:
                 samples = self.short_requests(self.args.latency_samples, 1)
+                if getattr(self.args, "concurrent_probes", False):
+                    after_latency = self.network_counters()
             splice = None
             if self.variant_env.get("STEER_VISION_SPLICE_STATS") == "1":
                 stop(self.tunnel_process)
@@ -630,7 +634,7 @@ table ip bench {{
                           build_env=self.variant_env, vision_splice=splice,
                           client_tcp_retransmits=net_after["client_retransmits"] - net_before["client_retransmits"],
                           server_tcp_retransmits=net_after["server_retransmits"] - net_before["server_retransmits"],
-                          network_before=net_before, network_after=net_after,
+                          network_before=net_before, network_after=net_after, network_after_latency=after_latency,
                           rss_before_kib=before["rss_kib"], rss_after_kib=after["rss_kib"],
                           peak_rss_kib=after["peak_rss_kib"], fds_before=before["fds"],
                           fds_after=after["fds"], threads=after["threads"], redirects=redirects,
