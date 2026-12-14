@@ -565,9 +565,10 @@ table ip bench {{
             concurrent = None
             if pending:
                 concurrent = [
-                    {"offset_s": start - started, "elapsed_s": duration, "error": error}
+                    {"offset_s": start - started, "elapsed_s": duration, "error": error,
+                     "completed_before_bulk_end": finish <= ended}
                     for start, finish, duration, error in pending.result()
-                    if start >= started and finish <= ended
+                    if started <= start < ended
                 ]
             if idle and holder.poll() is not None:
                 raise RuntimeError(f"idle holder exited during workload, see {held}")
