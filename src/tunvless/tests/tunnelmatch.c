@@ -7695,10 +7695,12 @@ static void t_server_first_send_at_a_redial_stops_the_deadlines(void) {
     pm_send(sport, dst, 1001, 2, TCP_ACK | TCP_FIN, NULL, 0);
     g_tk_empty = 1;
     int fixture = c->client_fin && !c->sent_any && !c->early && c->estab_ns;
+    c->fm_wait = 1;    /* the retry's transport has a deadline after reconnecting */
     uint64_t at = c->estab_ns + (SERVER_FIRST_MS + 1) * 1000000ull;
     int gone = conn_deadlines(c, &g_tun, at);
     check(fixture && !gone && g_tk_fired && c->pending && !c->fw_again && g_tk_fin == 0 && g_tk_n == 0,
           "a redial asked after the server-first empty send ends the deadline pass: no retry flag, no FIN to the dialer");
+    check(c->fm_wait == 1, "redial preserves the next transport deadline across fd replacement");
     tk_ready(c);
     while (g_live_n) conn_drop(&g_conns[g_live[0]]);
     stack_setup(&g_dial);

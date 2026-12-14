@@ -3023,7 +3023,7 @@ static int64_t first_wait_left(const struct conn *c, uint64_t now) {
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     /* The early data tail that did not fit the HTTP/2 window when the flow became ready: send it.
      * There may be no new client data to push it out. */
-    if (c->early && !c->aborted && c->fm_wait != WAIT_WIRE_TAIL) {
+    if (c->early && c->fm_wait != WAIT_WIRE_TAIL) {
         int ef = early_flush(c, tun);
         if (ef == SEND_REDIAL) return 0;
         if (ef < 0) {
@@ -3978,8 +3978,8 @@ static int mux_watch(unsigned idx, int fd, unsigned ev) {
 static int conn_redial(struct conn *c) {
     if (g_loop && c->fd >= 0) epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, c->fd, NULL);
     c->armed = 0;
-    c->fm_wait = 0;
-    c->no_due = 0;
+    /* A timed dialer keeps its next deadline across fd replacement. */
+    if (c->fm_wait == WAIT_WIRE_TAIL) c->fm_wait = 0;
     c->fd = -1;
     __atomic_store_n(&c->done, 0, __ATOMIC_RELEASE);
     c->pending = 1;
@@ -4354,6 +4354,7 @@ static int loop_turn(struct loop *L, int max_ms) {
         /* The queue to the node has room: the held ACK can go (flush_acks below rechecks
          * readiness itself). Writability alone means nothing to read, so skip the read. */
         uint32_t events = L->evs[i].events;
+        if ((events & EPOLLOUT) && (c->fm_wait != WAIT_WIRE_TAIL || c->ack_hold)) out_woke = 1;
         if (c->fm_wait == WAIT_WIRE_TAIL && (events & (EPOLLOUT | EPOLLERR | EPOLLHUP))) {
             int rc = c->aborted || (events & (EPOLLERR | EPOLLHUP))
                 ? SEND_FATAL : g_dl->ops->write_ready(SESS(c));
@@ -4368,7 +4369,6 @@ static int loop_turn(struct loop *L, int max_ms) {
                 room_watch(c);
             }
         }
-        if ((events & EPOLLOUT) && c->ack_hold) out_woke = 1;
         if (!(events & ~(uint32_t)EPOLLOUT)) continue;
         /* Data already read is handled by the second pass below; skipped here so that one
          * connection does not get a double share per turn at the expense of the others. */
