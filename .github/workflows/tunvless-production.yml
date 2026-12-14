@@ -62,7 +62,7 @@ jobs:
           sudo modprobe sch_netem
 
       - name: Build tc with netem seed support
-        if: endsWith(inputs.workload, '-seeded') || startsWith(inputs.workload, 'gso-') || startsWith(inputs.workload, 'vision-') || inputs.workload == 'window-ack-control'
+        if: endsWith(inputs.workload, '-seeded') || startsWith(inputs.workload, 'gso-') || startsWith(inputs.workload, 'vision-') || inputs.workload == 'window-ack-control' || startsWith(inputs.workload, 'write-credit') || inputs.workload == 'checksum'
         run: |
           sudo apt-get install -y --no-install-recommends bison flex
           cd "$RUNNER_TEMP"
@@ -160,13 +160,15 @@ jobs:
                     python3 src/tunvless/tests/bench/reality.py "${common[@]}"
                     --netem-pair-seed 441000)
             if [[ "$WORKLOAD" == checksum ]]; then
+              status=0
               offload=(--build-env upstream:STEER_TUN_NOGSO=1 --build-env candidate:STEER_TUN_NOGSO=1)
               "${seeded[@]}" "${offload[@]}" --workload iperf --iperf-udp-rate 40M \
                 --flow encrypted --direction download --duration 6 --streams 1 4 \
-                --profile clean loss --repeat 4 --latency-samples 0 --output results/checksum-udp
+                --profile clean loss --repeat 4 --latency-samples 0 --output results/checksum-udp || status=1
               "${seeded[@]}" "${offload[@]}" --workload https --flow encrypted \
                 --direction download --mib 12 --streams 1 4 --profile clean loss \
-                --repeat 4 --latency-samples 20 --output results/checksum-tcp
+                --repeat 4 --latency-samples 20 --output results/checksum-tcp || status=1
+              exit "$status"
             elif [[ "$WORKLOAD" == write-credit-stall ]]; then
               "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
                 --mib 12 --streams 4 --profile loss --repeat 2 --concurrent-probes \
