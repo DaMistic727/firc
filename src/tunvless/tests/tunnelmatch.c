@@ -41,6 +41,8 @@
 #include <arpa/inet.h>
 #include <sched.h>
 
+#include "fmlink.h"
+
 /* ---- connector thread stacks --------------------------------------------------- */
 
 static int g_refuse_threads;
@@ -209,6 +211,18 @@ int transport_write(struct transport *c, const unsigned char *d, size_t n) {
 }
 int transport_whole_writes(const struct transport *t) { (void)t; return g_whole; }
 const struct transport_ops tr_grpc = { .name = "grpc" };
+const struct transport_ops tr_tcp = { .name = "tcp" };
+struct fm_tail { unsigned test_marker; };
+static struct fm_tail g_test_tail;
+static int g_test_resumes;
+
+int fm_tail_resume(struct fm_tail **tail, int fd) {
+    (void)fd;
+    if (*tail != &g_test_tail) return TR_EIO;
+    g_test_resumes++;
+    *tail = NULL;
+    return 0;
+}
 int transport_read_zc(struct transport *c, unsigned char *buf, size_t cap,
                       const unsigned char **data, size_t *got) {
     (void)buf; (void)cap;
@@ -5895,6 +5909,50 @@ static void t_due_writable(void) {
     check(g_due_sent && g_due_sent >= drained, "due writable: kicked once the socket drains, not before");
     due_close(&g_L_due);
     close(sp[1]);
+}
+
+/* The armed fd owns the pending write. An unrelated event cannot resume it. */
+static void t_wire_tail_writable(void) {
+    struct conn *c = due_open(&g_L_due);
+    int sp[2];
+    if (!c || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sp) != 0) {
+        check(0, "wire tail: fixture connection");
+        if (c) due_close(&g_L_due);
+        return;
+    }
+    unsigned char fill[4096] = { 0 };
+    while (send(sp[0], fill, sizeof fill, MSG_DONTWAIT) > 0) {}
+    struct vl_sess *vs = SESS(c);
+    close(c->fd);
+    c->fd = vs->t.link.fd = sp[0];
+    c->armed = 0;
+    vs->t.link.tls.tx_defer = 1;
+    vs->t.link.tls.tx_tail = &g_test_tail;
+    int next;
+    g_test_resumes = 0;
+    check(conn_due(c, 0, &next) == 0 && c->fm_wait == WAIT_WIRE_TAIL,
+          "wire tail: a pending suffix waits for EPOLLOUT");
+    efd_wake(g_L_due.efd);
+    loop_turn(&g_L_due, 0);
+    check(g_test_resumes == 0 && (c->armed & ARM_OUT),
+          "wire tail: an unrelated wake does not resume a full socket");
+    while (recv(sp[1], fill, sizeof fill, MSG_DONTWAIT) > 0) {}
+    loop_turn(&g_L_due, 100);
+    check(g_test_resumes == 1 && c->fm_wait == 0 && !vs->t.link.tls.tx_tail,
+          "wire tail: EPOLLOUT resumes the suffix exactly once");
+    loop_turn(&g_L_due, 0);
+    check(g_test_resumes == 1 && !(c->armed & ARM_OUT),
+          "wire tail: a drained socket no longer watches EPOLLOUT");
+
+    vs->t.link.tls.tx_tail = &g_test_tail;
+    conn_due(c, 0, &next);
+    close(sp[1]);
+    __atomic_store_n(&g_own_fd, 1, __ATOMIC_RELEASE);
+    loop_turn(&g_L_due, 100);
+    __atomic_store_n(&g_own_fd, 0, __ATOMIC_RELEASE);
+    check(!c->used && g_test_resumes == 1,
+          "wire tail: HUP resets the connection without retrying its suffix");
+    due_close(&g_L_due);
 }
 
 /* catches: a failed delayed write ignored */
@@ -12942,6 +13000,7 @@ int main(void) {
     t_due_after_read();
     t_due_idle_latched();
     t_due_writable();
+    t_wire_tail_writable();
     t_due_fatal();
     t_server_first_wakes_loop();
     t_server_first_due_at_sleep();
