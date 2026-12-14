@@ -1,0 +1,21 @@
+name: tunvless write-credit scheduling research
+
+on:
+  push:
+    branches: [perf/tunvless-write-credit-lab]
+
+permissions:
+  contents: read
+
+jobs:
+  simulation:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          cc -O2 -Wall -Wextra -Werror src/tunvless/tests/bench/write-credit/scheduling.c -o /tmp/write-credit
+          /tmp/write-credit
