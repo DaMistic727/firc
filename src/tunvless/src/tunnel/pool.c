@@ -1060,9 +1060,9 @@ static int pl_has_data(const void *sess) {
     return g_pl.in[PL_K(s)]->has_data(CINNER(s));
 }
 static int pl_write_ready(void *sess) {
-    const struct pl_sess *s = sess;
+    struct pl_sess *s = sess;
     const struct dialer_ops *o = g_pl.in[PL_K(s)];
-    return o->write_ready(CINNER(s));
+    return o->write_ready(INNER(s));
 }
 
 static int pl_due(void *sess, uint64_t now_ms, int *next_ms) {
