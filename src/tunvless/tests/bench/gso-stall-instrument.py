@@ -117,9 +117,10 @@ args.stack.write_text(source)
 
 source = args.tls.read_text()
 replace("#include <errno.h>", "#include <errno.h>\n#include <time.h>")
+replace('#include "tls13.h"',
+        '#include "tls13.h"\n\n__thread uint64_t gso_tls_rx_poll, gso_tls_rx_ready;')
 replace("static int send_all(struct tls13 *t, const unsigned char *d, size_t n) {",
         """__thread uint64_t gso_tls_write_ns, gso_tls_write_max, gso_tls_write_calls;
-__thread uint64_t gso_tls_rx_poll, gso_tls_rx_ready;
 
 static uint64_t gso_tls_now(void) {
     struct timespec ts;
