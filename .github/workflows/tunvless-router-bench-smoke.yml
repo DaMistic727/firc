@@ -1,0 +1,64 @@
+name: tunvless router collector smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install traffic generator and router shell
+        run: |
+          apt_options=(-o Acquire::http::Timeout=15 -o Acquire::Retries=1
+                       -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                       -o Dir::Etc::sourceparts=-)
+          sudo timeout 90s apt-get "${apt_options[@]}" update
+          sudo timeout 90s apt-get "${apt_options[@]}" install -y --no-install-recommends iperf3 busybox
+      - name: Capture BusyBox and Linux counters during TCP and UDP traffic
+        working-directory: src/tunvless/tests/bench/router
+        run: |
+          mkdir smoke
+          iperf3 -s -B 127.0.0.1 > smoke/server.log 2>&1 &
+          target=$!
+          trap 'kill "$target" 2>/dev/null || true' EXIT
+          for proto in tcp udp; do
+            options=()
+            if [[ "$proto" == udp ]]; then options=(-u -b 10M -l 1200); fi
+            busybox ash snapshot.sh "$target" "smoke/$proto-before"
+            iperf3 -c 127.0.0.1 -t 2 -J "${options[@]}" > "smoke/$proto.json"
+            busybox ash snapshot.sh "$target" "smoke/$proto-after"
+            python3 report.py "smoke/$proto-before" "smoke/$proto-after" \
+              --iperf "smoke/$proto.json" > "smoke/$proto-summary.json"
+          done
+          ROUTER_USER_HZ=unknown busybox ash snapshot.sh "$target" smoke/nohz-before
+          sleep 1
+          ROUTER_USER_HZ=unknown busybox ash snapshot.sh "$target" smoke/nohz-after
+          python3 report.py smoke/nohz-before smoke/nohz-after > smoke/nohz-summary.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for proto in ("tcp", "udp"):
+              row = json.loads(Path(f"smoke/{proto}-summary.json").read_text())
+              assert row["received_bytes"] > 0
+              assert row["process_cpu_s_per_gib"] is not None
+              assert "cpu0" in row["cpu"]
+              assert row["softirq_counts"] is not None
+              assert row["memory_after_kib"]["VmRSS"] >= 0
+          fallback = json.loads(Path("smoke/nohz-summary.json").read_text())
+          assert fallback["user_hz"] is None
+          assert fallback["process_cpu_s_per_gib"] is None
+          assert fallback["cpu"]["cpu0"]["busy_ticks"] >= 0
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: router-collector-${{ matrix.runner }}
+          path: src/tunvless/tests/bench/router/smoke

@@ -1,0 +1,34 @@
+# Physical router benchmark
+
+Use one wired LAN traffic generator, one DUT running tunvless, and a separate WAN host running the test REALITY server and traffic origin. Keep the two endpoint hosts out of the router's CPU accounting. The destination and port must be routed through the intended TUN or `kernelTcp` path. Confirm this from the test configuration and origin and relay connections before collecting results. For a UDP case use TUN and verify that the UDP datagrams use VLESS/XUDP. Use the same node profile, cipher negotiation, MTU, offloads and worker count in each pair.
+
+The router needs a Linux shell with normal BusyBox commands and readable `/proc` entries for the benchmark process. The script runs twice per trial and writes raw counters. Python 3.10+ and iperf3 run on the workstation. The router can keep its existing firmware and Entware package set. For Entware firmware use its shell through the configured SSH listener. [Netcraze NC-1812 Entware installation](https://support.netcraze.ru/ultra/nc-1812/en/20980-installing-the-entware-repository-on-a-usb-drive.html) · [Entware target names](https://github.com/Entware/installer.sh/blob/master/generic.sh)
+
+## Run one trial
+
+1. Confirm the exact binary and active PID on the DUT. Save the Git commit, binary hash, toolchain/ABI, firmware and kernel versions, process model, routing mode, offload states, link rates and the test's TLS settings alongside the run. Use the SHA-pinned baseline and candidate from the same SDK. Keep secrets and full tunnel URI out of the report.
+2. Run `iperf3 -s` on the WAN origin. For a split-duplex test run a second server on port 5202. If the LAN host or WAN origin can saturate a direct control below the desired throughput, report that cap separately. TCP/UDP iperf3 observes the outer REALITY encrypted path unless actual inner TLS triggers Vision. Use the existing P0 HTTPS bulk probe or a verified HTTPS origin for Vision and record actual splice bytes.
+3. Copy `snapshot.sh` to an accessible directory on the DUT. Take the before snapshot and immediately start traffic on the wired LAN host. After traffic ends take the after snapshot using the same PID. Suggested shell sequence on the workstation with the outputs in an SSH-accessible writable directory on the router:
+
+```sh
+ssh "$DUT" "sh /tmp/snapshot.sh $TUN_PID /tmp/firc-trial-01-before"
+iperf3 -c "$ORIGIN" -t 60 -P 1 -O 3 -J > trial-01.json
+ssh "$DUT" "sh /tmp/snapshot.sh $TUN_PID /tmp/firc-trial-01-after"
+scp -r "$DUT:/tmp/firc-trial-01-before" "$DUT:/tmp/firc-trial-01-after" .
+python3 report.py firc-trial-01-before firc-trial-01-after --iperf trial-01.json > summary-01.json
+```
+
+The snapshots include SSH coordination and any omitted warm-up interval. Compare equal-length intervals, keep the gap short, and prefer no `-O` if precision of CPU/GiB is critical. Use iperf receiver goodput for the transfer rate. `collection_window_mbps` averages delivered bytes across the wider snapshot interval. Collect both JSON files for split duplex and pass `--iperf` twice. Kernel or older iperf builds can lack `--bidir` or usable UDP JSON. Prefer a current iperf on the endpoints or use `--bytes` with verified **receiver** octets. Report the two directions separately. [iperf3 command reference](https://software.es.net/iperf/invoking.html)
+
+For short-request latency sample a one-byte HTTPS response with a fresh connection per request from the LAN host. Capture curl exit status and `time_appconnect`, `time_starttransfer`, `time_total` with a monotonic start offset. Repeat while bulk transfer is active, then separately after it. Use the successful whole requests completed in the intended interval. Pass one value per line in milliseconds to `--latency-ms` and preserve timeouts and HTTP failures as separate counts. Keep at least 100 successful samples per scope if reporting p99. For idle use an interval of the same length and omit traffic arguments. For HTTPS Vision compare delivered bytes from the origin fixture and use `--bytes` on the reporter.
+
+## Counter semantics and missing tools
+
+- Normal mode collects process user/system ticks, aggregate and per-core `/proc/stat`, individual softirq kinds by core from `/proc/softirqs`, current RSS and the kernel's process-lifetime high-water RSS. Start a fresh process for comparable RSS peaks. Peak PSS and kernel socket memory are separate metrics.
+- `CLK_TCK` must come from the router's `getconf` or a verified value from a compatible target libc. If unavailable, the report preserves ticks and percentages, and leaves seconds and CPU/GiB unset. Provide `--hz` only with a verified value. Guest ticks are already included in user/nice and are counted once. iowait is separate, and the affected utilization percentage is omitted if iowait falls. The scripts reject changes in boot, PID start time and CPU topology. [Linux proc counters](https://docs.kernel.org/filesystems/proc.html)
+- Hardware counters are optional. If the firmware provides `perf` and grants PMU access, run a separate matched diagnostic pass. Start with `perf stat -x , -e cycles -p "$TUN_PID" -- sleep 60`. Add independently supported `instructions`, `branch-misses`, `cache-misses`; retain multiplexing information and unsupported event status. Linux events may be absent or filtered by the vendor kernel. `perf stat -a -A` is a separate per-core diagnostic only when supported and authorized. Use the normal snapshots regardless of PMU access. Do not mix software polling or perf results with uninstrumented performance pairs.
+- MT7988D is a three-core AArch64 implementation in the Keenetic KN-1812 hardware guide. Take counters on each visible CPU and record WAN/LAN link modes and hardware NAT state. For MIPS32r2/MIPSEL record endian, CPU model and Entware ABI; keep the same run count and matrix, with rates scaled down to the physical link and DUT. Keep the generator and loss injection off the router in all cases. PMU or driver behaviour must be checked on the actual firmware. [Keenetic KN-1812 guide](https://storage.googleapis.com/docs.help.keenetic.com/cli/5.1/en/cli_manual_kn-1812.pdf#page=35) · [Netcraze NC-1812 hardware](https://netcraze.ru/ru/netcraze-ultra)
+
+## Minimum comparison
+
+Run clean upload, download, split duplex and 1/4 streams. Run UDP with datagram size 1200 B and an explicit rate below baseline saturation, then at the intended rate. Use a transit Linux bridge for WAN RTT/loss and separate LAN loss when assessing the TUN RTX path. Repeat both candidate and baseline at least seven times in alternating order, record loss seed and exact qdisc counters where supported, and pair by workload and repetition. Compare goodput, process and whole-router CPU/GiB, per-core busy%, network softirq deltas, RSS and latency. Log run failures. Run a direct/routed control and idle control, check endpoint CPU, avoid thermal startup bias, and keep background traffic, offloads and operating conditions fixed.
