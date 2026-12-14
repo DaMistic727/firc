@@ -20,6 +20,7 @@
 #include "vision.h"
 #include "client.h"
 #include "vldial.h"
+#include "fmlink.h"
 #include "stack.h"
 #include "pool.h"
 #include "ratelog.h"
@@ -345,6 +346,12 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
                    const unsigned char *data, size_t n) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
+    if (!udp && s->t.fr == &tr_tcp && !s->t.enc && !s->t.link.tls.fm) {
+        _Static_assert(TUNNEL_BUF + 512 <= FM_TAIL_MAX, "a VLESS write must fit the wire tail");
+        if (s->t.link.tls.tx_tail) return SEND_AGAIN;
+        if (n > TUNNEL_BUF) return SEND_FATAL;
+        s->t.link.tls.tx_defer = 1;
+    }
     /* out is needed only to join the header or the Vision frames and the data into one buffer.
      * Usually there is nothing to join (the header goes once per connection, and Vision pads
      * only the first few writes), and the data goes straight from the packet, uncopied. */
@@ -695,6 +702,8 @@ int vless_tunnel_run(const struct tun_cfg *tc, const struct pool_cfg *pc, stack_
 static long vl_room(const void *ctx, void *sess) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
+    if (s->t.link.tls.tx_defer)
+        return s->t.link.tls.tx_tail ? 0 : INT32_MAX;
     long r = transport_room(&s->t), q = s->t.link.tls.fm ? transport_mask_room(&s->t) : -1;
     if (q >= 0 && (r < 0 || q < r)) r = q;
     if (r < 0) return -1;
@@ -704,10 +713,20 @@ static long vl_room(const void *ctx, void *sess) {
     return r > 0 ? r : 0;
 }
 
+static int vl_write_ready(void *sess) {
+    struct vl_sess *s = sess;
+    int rc = fm_tail_resume(&s->t.link.tls.tx_tail, s->t.link.fd);
+    return rc < 0 ? SEND_FATAL : rc ? SEND_AGAIN : SEND_OK;
+}
+
 static int vl_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct vl_sess *s = sess;
+    if (s->t.link.tls.tx_defer) {
+        *next_ms = s->t.link.tls.tx_tail ? DUE_WRITE_READY : -1;
+        return SEND_OK;
+    }
     if (transport_idle(&s->t)) {
-        *next_ms = -2;
+        *next_ms = !s->header_sent && s->t.fr == &tr_tcp ? -1 : -2;
         return SEND_OK;
     }
     return transport_due(&s->t, now_ms, next_ms) ? SEND_FATAL : SEND_OK;
@@ -772,6 +791,7 @@ const struct dialer_ops vless_dialer = {
     .send = vl_send,
     .room = vl_room,
     .due = vl_due,
+    .write_ready = vl_write_ready,
     .up_write = vl_up_write,
     .dgram_frame = vl_dgram_frame,
     .read = vl_read,

@@ -75,6 +75,8 @@ struct tls13 {
     int fd;
     struct fm_link *fm;
     int ready;
+    unsigned char tx_defer;
+    struct fm_tail *tx_tail;
     /* Read buffer: take everything the socket has in one call and assemble records from here.
      * Without it each record cost several system calls and a wait for the rest of it
      * (16,000 reads a second of 600 bytes, 80% of loop time inside reads). The price is 16 KB

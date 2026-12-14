@@ -254,6 +254,7 @@ typedef char conn_hot_size_check[sizeof(struct conn) <= 224 ? 1 : -1];
 /* Bits of conn.armed. */
 #define ARM_IN  1
 #define ARM_OUT 2
+#define WAIT_WIRE_TAIL 3
 
 /* How long to wait for ACKs after the server closed. A fixed limit, not "as long as it takes":
  * the client may be gone, and then the ring never empties. */
@@ -1603,6 +1604,7 @@ static void ib_udp_forget(const struct conn *c) {
 
 static void conn_drop(struct conn *c) {
     TR("closing conn#%ld fd=%d\n", (long)(c - g_conns), c->fd);
+    if (!c->pending && c->fm_wait == WAIT_WIRE_TAIL && c->fd >= 0) sock_linger(c->fd, 1);
     if (c->ib_udp) ib_udp_forget(c);
     if (g_ls->up.c == c) g_ls->up.c = NULL;                 /* gathered bytes: never acknowledged */
     if (c->sock && c->cfd >= 0) sock_rst(c->cfd);
@@ -1634,7 +1636,7 @@ static long conn_room(const struct conn *c) {
 
 static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
     *next_ms = -1;
-    if (c->no_due || !g_dl->ops->due) return 0;
+    if (c->no_due || c->fm_wait == WAIT_WIRE_TAIL || !g_dl->ops->due) return 0;
     int dr = g_dl->ops->due(SESS(c), now_ms, next_ms);
     if (dr == SEND_REDIAL) return conn_redial(c) == 0 ? SEND_REDIAL : -1;
     if (dr != SEND_OK) return -1;
@@ -1642,7 +1644,8 @@ static int conn_due(struct conn *c, uint64_t now_ms, int *next_ms) {
         c->no_due = 1;
         *next_ms = -1;
     }
-    c->fm_wait = (uint8_t)(*next_ms < 0 ? 0 : *next_ms ? 1 : 2);
+    c->fm_wait = (uint8_t)(*next_ms == DUE_WRITE_READY ? WAIT_WIRE_TAIL :
+                           *next_ms < 0 ? 0 : *next_ms ? 1 : 2);
     return 0;
 }
 
@@ -2362,7 +2365,7 @@ static void drain_conn(struct conn *c, const struct tun_dev *tun);
 static int send_or_wait(struct conn *c, const struct tun_dev *tun, const unsigned char *d,
                         size_t n) {
     int sr = upstream_send(c, d, n);
-    if (sr != SEND_AGAIN || c->mux) return sr;
+    if (sr != SEND_AGAIN || c->mux || c->fm_wait == WAIT_WIRE_TAIL) return sr;
     struct pollfd sp = { .fd = c->fd, .events = POLLIN };
     if (!(g_dl->ops->caps & DC_ACK_PACED) && client_can_take_record(c) &&
         poll(&sp, 1, 5) > 0 && (sp.revents & POLLIN)) {
@@ -2412,6 +2415,7 @@ static void up_flush(const struct tun_dev *tun) {
         if (sr == SEND_REDIAL) return;
         if (sr == SEND_CLOSED) return;
         if (sr == SEND_AGAIN) {
+            if (c->fm_wait == WAIT_WIRE_TAIL) c->ack_due = 1;
             TR("window closed, %u gathered bytes not acknowledged — the client will resend\n",
                (unsigned)(g_ls->up.n - off));
             return;
@@ -2722,6 +2726,7 @@ static void handle_packet(const struct tun_dev *tun, const unsigned char *pkt, s
         /* Still not possible: do not acknowledge and do not move the counter, as if the packet
          * never came. The client resends it; this is the only way to hold the flow back without
          * storing unsent data. */
+        if (c->fm_wait == WAIT_WIRE_TAIL) c->ack_due = 1;
         TR("window closed, packet not acknowledged — the client will resend\n");
         return;
     }
@@ -2834,6 +2839,7 @@ static void drain_conn_reads(struct conn *c, const struct tun_dev *tun) {
             c->closed_at = g_now_ns;
             /* Cut, not closed: the client gets RST from the common pass (the aborted field). */
             if ((((c->mux || pr != READ_CLOSED) && conn_node_lost(c)) || pr == PUMP_DUE) && !c->is_udp) c->aborted = 1;
+            if (pr != READ_CLOSED && c->fm_wait == WAIT_WIRE_TAIL) c->aborted = 1;
             TR("server closed conn#%ld, waiting for ACK of %u bytes\n",
                (long)(c - g_conns), c->rtx.len);
             return;
@@ -3017,7 +3023,7 @@ static int64_t first_wait_left(const struct conn *c, uint64_t now) {
 static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t now) {
     /* The early data tail that did not fit the HTTP/2 window when the flow became ready: send it.
      * There may be no new client data to push it out. */
-    if (c->early) {
+    if (c->early && !c->aborted && c->fm_wait != WAIT_WIRE_TAIL) {
         int ef = early_flush(c, tun);
         if (ef == SEND_REDIAL) return 0;
         if (ef < 0) {
@@ -3065,7 +3071,7 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
         return 1;
     }
 
-    if (c->client_fin && !c->fin_up && !c->early && !c->srv_closed && !c->is_udp && g_dl->ops->finish) {
+    if (c->client_fin && c->fm_wait != WAIT_WIRE_TAIL && !c->fin_up && !c->early && !c->srv_closed && !c->is_udp && g_dl->ops->finish) {
         int fr = g_dl->ops->finish(g_dl->ctx, SESS(c));
         if (fr == SEND_FATAL) {
             conn_reset(c, tun);
@@ -3083,6 +3089,12 @@ static int conn_deadlines(struct conn *c, const struct tun_dev *tun, uint64_t no
     if (c->client_fin && !c->srv_closed && (c->fin_up || !g_dl->ops->finish) && g_now_s - c->last > CLOSE_DRAIN_MS / 1000) {
         c->srv_closed = 1;
         c->closed_at = now;
+    }
+
+    if (c->fm_wait == WAIT_WIRE_TAIL && c->srv_closed) {
+        if ((now - c->closed_at) / 1000000 < CLOSE_DRAIN_MS) return 0;
+        conn_reset(c, tun);
+        return 1;
     }
 
     if (c->srv_closed && c->sock) {
@@ -3966,6 +3978,8 @@ static int mux_watch(unsigned idx, int fd, unsigned ev) {
 static int conn_redial(struct conn *c) {
     if (g_loop && c->fd >= 0) epoll_ctl(g_loop->ep, EPOLL_CTL_DEL, c->fd, NULL);
     c->armed = 0;
+    c->fm_wait = 0;
+    c->no_due = 0;
     c->fd = -1;
     __atomic_store_n(&c->done, 0, __ATOMIC_RELEASE);
     c->pending = 1;
@@ -4119,8 +4133,15 @@ static int loop_turn(struct loop *L, int max_ms) {
             if (c->mux && __atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) wait_ms = 0;
             continue;
         }
-        if (c->fm_wait && c->srv_closed) c->fm_wait = 0;
-        if (c->fm_wait) {
+        if (c->fm_wait == WAIT_WIRE_TAIL) {
+            if (c->srv_closed) {
+                uint64_t elapsed = (now - c->closed_at) / 1000000;
+                int left = elapsed >= CLOSE_DRAIN_MS ? 0 : CLOSE_DRAIN_MS - (int)elapsed;
+                if (left < wait_ms) wait_ms = left;
+            }
+        } else if (c->fm_wait && c->srv_closed) {
+            c->fm_wait = 0;
+        } else if (c->fm_wait) {
             int next;
             int dr = conn_due(c, now / 1000000, &next);
             if (dr == SEND_REDIAL) {
@@ -4166,7 +4187,7 @@ static int loop_turn(struct loop *L, int max_ms) {
          * its header, emit_to_client), there is nothing to wait for: a level-triggered
          * EPOLLOUT on a writable descriptor would wake the loop on every turn for nothing. */
         if (c->ack_hold && !c->ack_due) c->ack_hold = 0;
-        unsigned arm = (want ? ARM_IN : 0u) | (c->ack_hold || c->fm_wait == 2 ? ARM_OUT : 0u);
+        unsigned arm = (want ? ARM_IN : 0u) | (c->ack_hold || c->fm_wait >= 2 ? ARM_OUT : 0u);
         if (!c->mux && c->fd >= 0 && arm != c->armed) {
             struct epoll_event e = { .events = (arm & ARM_IN ? EPOLLIN : 0u) |
                                                (arm & ARM_OUT ? EPOLLOUT : 0u),
@@ -4332,8 +4353,23 @@ static int loop_turn(struct loop *L, int max_ms) {
         if (!c->used || c->pending || c->born_turn == g_turn) continue;
         /* The queue to the node has room: the held ACK can go (flush_acks below rechecks
          * readiness itself). Writability alone means nothing to read, so skip the read. */
-        if (L->evs[i].events & EPOLLOUT) out_woke = 1;
-        if (!(L->evs[i].events & ~(uint32_t)EPOLLOUT)) continue;
+        uint32_t events = L->evs[i].events;
+        if (c->fm_wait == WAIT_WIRE_TAIL && (events & (EPOLLOUT | EPOLLERR | EPOLLHUP))) {
+            int rc = c->aborted || (events & (EPOLLERR | EPOLLHUP))
+                ? SEND_FATAL : g_dl->ops->write_ready(SESS(c));
+            if (rc == SEND_FATAL) {
+                conn_node_lost(c);
+                conn_reset(c, tun);
+                continue;
+            }
+            if (rc == SEND_OK) {
+                c->fm_wait = 0;
+                c->last = g_now_s;
+                room_watch(c);
+            }
+        }
+        if ((events & EPOLLOUT) && c->ack_hold) out_woke = 1;
+        if (!(events & ~(uint32_t)EPOLLOUT)) continue;
         /* Data already read is handled by the second pass below; skipped here so that one
          * connection does not get a double share per turn at the expense of the others. */
         if (c->rx_ready) continue;

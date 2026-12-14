@@ -204,6 +204,8 @@ static int send_all(struct tls13 *t, const unsigned char *d, size_t n) {
         ssize_t w = fm_send(t->fm, t->fd, d, n, 0);
         return w < 0 ? (int)w : 0;
     }
+    if (t->tx_defer)
+        return fm_tail_send(&t->tx_tail, t->fd, d, n) < 0 ? TLS13_EIO : 0;
     size_t sent = 0;
     while (sent < n) {
         ssize_t w = write(t->fd, d + sent, n - sent);

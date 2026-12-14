@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
@@ -69,6 +70,7 @@ ssize_t tr_lk_send(struct tr_link *l, const void *d, size_t n) {
     /* send with MSG_NOSIGNAL, not write: a socket closed by the node fails the write (EPIPE)
      * instead of raising SIGPIPE, even in a process that did not ignore it (the tests). Over
      * TLS, tls13_write relies on main ignoring SIGPIPE (src/main.c). */
+    if (l->tls.tx_defer) return fm_tail_send(&l->tls.tx_tail, l->fd, d, n);
     return send(l->fd, d, n, MSG_NOSIGNAL);
 }
 
@@ -87,6 +89,9 @@ void tr_link_close(struct tr_link *l) {
     l->fd = -1;
     fm_link_free(l->tls.fm);
     l->tls.fm = NULL;
+    free(l->tls.tx_tail);
+    l->tls.tx_tail = NULL;
+    l->tls.tx_defer = 0;
     /* The cipher contexts live on the heap and leak over thousands of connections if not freed.
      * Also called for a link that never reached TLS: freeing an empty state is harmless, and
      * this place need not know how far the handshake got. */

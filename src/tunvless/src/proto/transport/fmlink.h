@@ -24,6 +24,13 @@ struct fm_hc_env { size_t n, cap; struct fm_hc_var *v; unsigned meta; uint64_t m
 typedef int (*fm_emit_fn)(void *arg, const unsigned char *d, size_t n, int64_t gap_ms);
 
 struct fm_link;
+struct fm_tail;
+
+/* One accepted VLESS write may emit several TLS records or direct fragments.
+ * The remainder is held only after a short write, and drained on EPOLLOUT. */
+#define FM_TAIL_MAX (24 * 1024)
+ssize_t fm_tail_send(struct fm_tail **tail, int fd, const unsigned char *data, size_t n);
+int fm_tail_resume(struct fm_tail **tail, int fd);
 struct fm_layer;
 
 struct fm_ops {

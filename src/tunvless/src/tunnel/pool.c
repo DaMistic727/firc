@@ -1059,6 +1059,12 @@ static int pl_has_data(const void *sess) {
     const struct pl_sess *s = sess;
     return g_pl.in[PL_K(s)]->has_data(CINNER(s));
 }
+static int pl_write_ready(void *sess) {
+    const struct pl_sess *s = sess;
+    const struct dialer_ops *o = g_pl.in[PL_K(s)];
+    return o->write_ready(CINNER(s));
+}
+
 static int pl_due(void *sess, uint64_t now_ms, int *next_ms) {
     struct pl_sess *s = sess;
     const struct dialer_ops *o = g_pl.in[PL_K(s)];
@@ -1459,6 +1465,7 @@ static const struct dialer *pool_setup(const struct pool_cfg *pc) {
     g_pl_ops.send = pl_send;
     g_pl_ops.room = pl_room;
     g_pl_ops.finish = any_finish ? pl_finish : NULL;
+    g_pl_ops.write_ready = pl_write_ready;
     g_pl_ops.due = any_due ? pl_due : NULL;
     g_pl_ops.up_write = any_up ? pl_up_write : NULL;
     g_pl_ops.dgram_frame = pl_dgram_frame;

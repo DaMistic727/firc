@@ -132,6 +132,50 @@ out:
     return rc;
 }
 
+struct fm_tail {
+    size_t off, len;
+    unsigned char data[FM_TAIL_MAX];
+};
+
+static ssize_t tail_write(int fd, const unsigned char *data, size_t n) {
+    ssize_t sent;
+    do { sent = send(fd, data, n, MSG_DONTWAIT | MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return sent;
+}
+
+ssize_t fm_tail_send(struct fm_tail **slot, int fd, const unsigned char *data, size_t n) {
+    ssize_t sent = 0;
+    if (n > FM_TAIL_MAX) return TR_EIO;
+    if (!*slot) {
+        sent = tail_write(fd, data, n);
+        if (sent < 0) return TR_EIO;
+        if ((size_t)sent == n) return sent;
+        struct fm_tail *tail = malloc(sizeof(*tail));
+        if (!tail) return TR_EIO;
+        tail->off = tail->len = 0;
+        *slot = tail;
+    }
+    struct fm_tail *tail = *slot;
+    size_t left = n - (size_t)sent;
+    if (left > sizeof(tail->data) - tail->len) return TR_EIO;
+    memcpy(tail->data + tail->len, data + sent, left);
+    tail->len += left;
+    return (ssize_t)n;
+}
+
+int fm_tail_resume(struct fm_tail **slot, int fd) {
+    struct fm_tail *tail = *slot;
+    if (!tail) return 0;
+    ssize_t sent = tail_write(fd, tail->data + tail->off, tail->len - tail->off);
+    if (sent < 0) return TR_EIO;
+    tail->off += (size_t)sent;
+    if (tail->off < tail->len) return 1;
+    free(tail);
+    *slot = NULL;
+    return 0;
+}
+
 static void q_release(struct fm_link *l) {
     free(l->qd);
     free(l->qp);
