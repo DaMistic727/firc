@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-admission, checksum]
+        options: [tcp, udp, queue, short, window, desync, desync-first, desync-deadline, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-admission, checksum]
         default: tcp
       routing:
         type: choice
@@ -24,6 +24,7 @@ env:
   WORKLOAD: ${{ inputs.workload }}
   ROUTING: ${{ inputs.routing }}
   QUEUE_BASE: cb23b1e4f0db0d9d43293cc17cb341b808731011
+  TIMER_BEFORE: e60bf0959544d40d1893ea525f64196e722398ab
   VISION_OFF: 8189567dcf7c7fd6cbf65bd111254285abd28cc3
   WINDOW_BEFORE_QA: 4c399e66ef5ab6cdab565e98dcdfd09b4520cce6
 
@@ -91,6 +92,7 @@ jobs:
           if [[ "$WORKLOAD" == queue || "$WORKLOAD" == write-credit* ]]; then labels+=(QUEUE_BASE); fi
           if [[ "$WORKLOAD" == vision-layout ]]; then labels+=(VISION_OFF); fi
           if [[ "$WORKLOAD" == window-ack-control ]]; then labels+=(WINDOW_BEFORE_QA); fi
+          if [[ "$WORKLOAD" == desync-deadline ]]; then labels+=(TIMER_BEFORE); fi
           for label in "${labels[@]}"; do
             sha=${!label}
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
@@ -146,6 +148,32 @@ jobs:
               done
             done
             ! grep -Eq '^[0-9]+ [^ ]+ [1-9][0-9]*$' results/desync-status.txt
+          elif [[ "$WORKLOAD" == desync-deadline ]]; then
+            tests="$GITHUB_WORKSPACE/src/tunvless/tests"
+            awk '
+              /^start_tun "\$tmp\/mem\.bin"/ { setup_done=1 }
+              /^CLIENT_SLOW_RACE=/ { timing=1 }
+              !setup_done || timing {
+                print
+                if ($0 == "PP=\"\" TP=\"\"") print "PP2=\"\""
+              }
+            ' "$tests/desync-dial.sh" > "$tests/desync-deadline.sh"
+            grep -q '^exec 7<>' "$tests/desync-deadline.sh"
+            grep -q '^check "plain_race_ends_at_10s' "$tests/desync-deadline.sh"
+            for label in UPSTREAM TIMER_BEFORE CANDIDATE; do
+              source="$RUNNER_TEMP/$label/src/tunvless"
+              make -C "$source" -j2 CFLAGS_EXTRA=-Werror out/tests/dsymempre
+              result=0
+              sudo env TUNVLESS="$source/out/tunvless" DSYMEMPRE="$source/out/tests/dsymempre" \
+                sh "$tests/desync-deadline.sh" > "results/desync-$label.log" 2>&1 || result=$?
+              cat "results/desync-$label.log"
+              if [[ "$label" == TIMER_BEFORE ]]; then
+                [[ "$result" == 1 ]]
+                grep -q '^FAIL plain_race_ends_at_10s' "results/desync-$label.log"
+              else
+                [[ "$result" == 0 ]]
+              fi
+            done
           elif [[ "$WORKLOAD" == desync ]]; then
             result=0
             for label in UPSTREAM CANDIDATE; do
