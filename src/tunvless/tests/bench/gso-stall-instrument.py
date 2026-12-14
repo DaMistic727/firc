@@ -23,12 +23,14 @@ replace("    uint64_t recv_ns, pkt_ns, tun_read_ns;",
     uint64_t stall_tx_ns, stall_tx_max, stall_tx_calls, stall_tx_slow;
     uint64_t stall_tun_batches, stall_tun_budget;
     uint64_t stall_ready_wakes, stall_upload_bytes;
-    uint64_t stall_refused_bytes, stall_ahead_bytes, stall_repeat_bytes;""")
+    uint64_t stall_refused_bytes, stall_ahead_bytes, stall_repeat_bytes;
+    uint64_t stall_local_reads, stall_local_bytes, stall_local_empty;""")
 replace('    memset(&g_st, 0, sizeof(g_st));',
         '''    fprintf(stderr, "tunvless[debug] gso-stall[%d]: window_ms=%.2f turns=%llu packets=%llu"
             " batches=%llu budget_hits=%llu tx_calls=%llu tx_wall_ms=%.2f"
             " ready_wakes=%llu upload_bytes=%llu"
             " refused_bytes=%llu ahead_bytes=%llu repeat_bytes=%llu"
+            " local_reads=%llu local_bytes=%llu local_empty=%llu"
             " tx_over_5ms=%llu tx_max_ms=%.2f client_write_ms=%.2f"
             " tls_write_calls=%llu tls_write_wall_ms=%.2f tls_write_max_ms=%.2f\\n",
             g_worker, (double)window_ns / 1e6, (unsigned long long)g_st.iters,
@@ -38,6 +40,8 @@ replace('    memset(&g_st, 0, sizeof(g_st));',
             (unsigned long long)g_st.stall_ready_wakes, (unsigned long long)g_st.stall_upload_bytes,
             (unsigned long long)g_st.stall_refused_bytes, (unsigned long long)g_st.stall_ahead_bytes,
             (unsigned long long)g_st.stall_repeat_bytes,
+            (unsigned long long)g_st.stall_local_reads, (unsigned long long)g_st.stall_local_bytes,
+            (unsigned long long)g_st.stall_local_empty,
             (unsigned long long)g_st.stall_tx_slow,
             (double)g_st.stall_tx_max / 1e6, (double)g_st.tun_write_ns / 1e6,
             (unsigned long long)gso_tls_write_calls, (double)gso_tls_write_ns / 1e6,
@@ -79,6 +83,13 @@ replace("    if (k.seq != exp) { c->ack_due = 1; return; }",
         c->ack_due = 1;
         return;
     }""")
+replace("        ssize_t n = recv(c->cfd, buf, cap, MSG_DONTWAIT);",
+        """        ssize_t n = recv(c->cfd, buf, cap, MSG_DONTWAIT);
+        if (g_stats) {
+            g_st.stall_local_reads++;
+            if (n > 0) g_st.stall_local_bytes += (size_t)n;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) g_st.stall_local_empty++;
+        }""")
 args.stack.write_text(source)
 
 

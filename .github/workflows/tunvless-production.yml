@@ -8,7 +8,7 @@ on:
         required: true
       workload:
         type: choice
-        options: [tcp, udp, queue, short, window, desync, desync-first, desync-deadline, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-admission, checksum]
+        options: [tcp, udp, queue, short, window, desync, desync-first, desync-deadline, tcp-seeded, udp-seeded, gso-latency, gso-stall, gso-negative, vision-isolate, vision-layout, window-ack-control, write-credit, write-credit-stall, write-credit-bulk, write-credit-bulk-traced, write-credit-admission, checksum]
         default: tcp
       routing:
         type: choice
@@ -99,7 +99,7 @@ jobs:
             git worktree add --detach "$RUNNER_TEMP/$label" "$sha"
             source="$RUNNER_TEMP/$label/src/tunvless"
             ln -s "$GITHUB_WORKSPACE/src/tunvless/third_party" "$source/third_party"
-            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall || "$WORKLOAD" == write-credit-admission ]]; then
+            if [[ "$WORKLOAD" == gso-stall || "$WORKLOAD" == write-credit-stall || "$WORKLOAD" == write-credit-admission || "$WORKLOAD" == write-credit-bulk-traced ]]; then
               probe=src/tunvless/tests/bench/gso-stall-instrument.py
               python3 "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c"
               sha256sum "$probe" "$source/src/tunnel/stack.c" "$source/src/proto/tls/tls13.c" >> results/variants.txt
@@ -208,6 +208,11 @@ jobs:
                 --build-env upstream:STEER_TUN_RCVWND=65535 --build-env candidate:STEER_TUN_RCVWND=65535 \
                 --build-env p0-queue:STEER_TUN_RCVWND=65535 || status=1
               exit "$status"
+            elif [[ "$WORKLOAD" == write-credit-bulk-traced ]]; then
+              "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
+                --mib 12 --streams 4 --profile loss --repeat 2 --latency-samples 0 --syscalls \
+                --build-env upstream:STEER_TUN_STATS=1 --build-env candidate:STEER_TUN_STATS=1 \
+                --build-env p0-queue:STEER_TUN_STATS=1 --output results/write-credit-bulk-traced
             elif [[ "$WORKLOAD" == write-credit-bulk ]]; then
               "${seeded[@]}" --workload https --flow encrypted vision --direction duplex \
                 --mib 12 --streams 4 --profile loss --repeat 4 --latency-samples 0 \
