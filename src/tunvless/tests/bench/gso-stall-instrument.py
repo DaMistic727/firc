@@ -6,6 +6,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("stack", type=Path)
 parser.add_argument("tls", type=Path)
+parser.add_argument("--probe-full-record-read", action="store_true")
 args = parser.parse_args()
 source = args.stack.read_text()
 
@@ -90,6 +91,13 @@ replace("        ssize_t n = recv(c->cfd, buf, cap, MSG_DONTWAIT);",
             if (n > 0) g_st.stall_local_bytes += (size_t)n;
             else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) g_st.stall_local_empty++;
         }""")
+if args.probe_full_record_read:
+    replace("""        size_t cap = EARLY_CAP - c->early_n;
+        if (cap > UP_MAX) cap = UP_MAX;
+        long room = conn_room(c);""",
+            """        long room = conn_room(c);
+        size_t cap = c->sent_any && room == INT32_MAX ? 16384 : EARLY_CAP - c->early_n;
+        if (cap > UP_MAX) cap = UP_MAX;""")
 args.stack.write_text(source)
 
 
