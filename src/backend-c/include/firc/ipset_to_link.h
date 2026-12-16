@@ -135,7 +135,8 @@ firc_err_t firc_ipset_to_link_take_subnets(firc_ipset_to_link_t *l, firc_ipv4_su
                                            size_t n4, firc_ipv6_subnet_t **v6, size_t n6,
                                            bool *changed);
 
-/* Zero-copy transfer of split arrays; on no-change or failure *s stays owned by the caller. */
+/* Zero-copy transfer of split arrays populated via firc_nf_subnets_reserve/push4/push6;
+   on no-change or failure *s stays owned by the caller. */
 firc_err_t firc_ipset_to_link_take_split(firc_ipset_to_link_t *l, firc_nf_subnets_t *s, bool *changed);
 
 typedef struct firc_nf_prefix {

@@ -290,13 +290,14 @@ typedef struct subnet_counts {
 } subnet_counts_t;
 
 static void count_rule_hint(const char *type, const char *proto, const char *ports, subnet_counts_t *c) {
-    bool has_proto = proto != NULL && proto[0] != '\0';
+    uint8_t proto_num = 0;
+    if (!firc_rule_parse_proto(proto, &proto_num)) { return; }
     bool has_ports = ports != NULL && ports[0] != '\0';
-    if (!has_proto && has_ports) { return; }
+    if (proto_num == 0 && has_ports) { return; }
     if (strcmp(type, FIRC_RULE_SUBNET) == 0) {
-        if (has_proto) { c->full4++; } else { c->bare4++; }
+        if (proto_num != 0) { c->full4++; } else { c->bare4++; }
     } else if (strcmp(type, FIRC_RULE_SUBNET6) == 0) {
-        if (has_proto) { c->full6++; } else { c->bare6++; }
+        if (proto_num != 0) { c->full6++; } else { c->bare6++; }
     }
 }
 

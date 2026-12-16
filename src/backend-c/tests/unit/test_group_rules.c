@@ -1727,6 +1727,44 @@ TEST split_subnets_preserve_classification_order_validation_and_ownership(void)
     ASSERT_EQ(FIRC_OK, firc_ipset_to_link_take_split(l, &s, &changed));
     ASSERT(changed && s.bare4 == NULL && s.full4 == NULL && s.bare6 == NULL && s.full6 == NULL);
 
+    /* Staged iptables rules from split storage must match flat build_subnet_rules_dev byte-for-byte. */
+    ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(ipt4, ipt6));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_stage_for_test(l));
+    ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt4));
+    ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt6));
+
+    firc_fake_ipt_t *ref_f4 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
+    firc_fake_ipt_t *ref_f6 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
+    firc_ipt_t *ref_ipt4 = firc_ipt_new(firc_fake_ipt_as_xt(ref_f4), "FIRC_");
+    firc_ipt_t *ref_ipt6 = firc_ipt_new(firc_fake_ipt_as_xt(ref_f6), "FIRC_");
+    firc_fake_xt_set(firc_fake_ipt_xt(ref_f4), "FIRC_spS4", 1);
+    firc_fake_xt_set(firc_fake_ipt_xt(ref_f6), "FIRC_spS6", 2);
+    ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(ref_ipt4, ref_ipt6));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_rules(ref_ipt4, "FIRC_sp", "nwg0", 0, 0, NULL, "sp"));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_subnet_rules(ref_ipt4, "FIRC_sp", 0,
+                                                             v4, sizeof(v4) / sizeof(v4[0]),
+                                                             v6, sizeof(v6) / sizeof(v6[0])));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_rules(ref_ipt6, "FIRC_sp", "nwg0", 0, 0, NULL, "sp"));
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_build_subnet_rules(ref_ipt6, "FIRC_sp", 0,
+                                                             v4, sizeof(v4) / sizeof(v4[0]),
+                                                             v6, sizeof(v6) / sizeof(v6[0])));
+    ASSERT_EQ(FIRC_OK, firc_ipt_commit(ref_ipt4));
+    ASSERT_EQ(FIRC_OK, firc_ipt_commit(ref_ipt6));
+
+    char *got_m4 = firc_fake_ipt_print(f4, "mangle");
+    char *ref_m4 = firc_fake_ipt_print(ref_f4, "mangle");
+    char *got_m6 = firc_fake_ipt_print(f6, "mangle");
+    char *ref_m6 = firc_fake_ipt_print(ref_f6, "mangle");
+    ASSERT(got_m4 != NULL && ref_m4 != NULL && got_m6 != NULL && ref_m6 != NULL);
+    ASSERT_STR_EQ(ref_m4, got_m4);
+    ASSERT_STR_EQ(ref_m6, got_m6);
+    free(got_m4);
+    free(ref_m4);
+    free(got_m6);
+    free(ref_m6);
+    firc_ipt_free(ref_ipt4);
+    firc_ipt_free(ref_ipt6);
+
     /* Identical split with trailing garbage past NUL in ports compares equal and keeps caller ownership. */
     firc_nf_subnets_t eq = {0};
     for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) {
@@ -1781,6 +1819,11 @@ TEST split_subnets_preserve_classification_order_validation_and_ownership(void)
     ASSERT(changed);
     ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(ipt4, ipt6));
     ASSERT_EQ(FIRC_ERR_INVAL, firc_ipset_to_link_stage_for_test(l));
+    ASSERT_EQ(FIRC_OK, firc_ipt_commit(ipt4));
+    ASSERT_FALSEm("prescan must reject before emitting the bare set rule",
+                  any_arg_equals(f4, "mangle", "FIRC_sp", "FIRC_spS4"));
+    ASSERT_FALSEm("prescan must reject before emitting any port rule",
+                  any_arg_equals(f4, "mangle", "FIRC_sp", "443"));
 
     /* Invalid take_split arguments leave changed=false and return INVAL. */
     firc_nf_subnets_t inv = {.bare4 = NULL, .n_bare4 = 1};
