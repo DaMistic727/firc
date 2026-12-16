@@ -37,10 +37,7 @@ struct firc_ipset_to_link {
     firc_tunnel_dev_fn tunnel_dev;
     void *tunnel_ud;
     char *group_id;
-    firc_ipv4_subnet_t *sub4;
-    size_t n_sub4;
-    firc_ipv6_subnet_t *sub6;
-    size_t n_sub6;
+    firc_nf_subnets_t subs;
     firc_nf_print_t bare_print[2];
     firc_nf_devices_t dev;
     bool pool_rejected;
@@ -102,8 +99,7 @@ void firc_ipset_to_link_free(firc_ipset_to_link_t *l) {
     free(l->chain_name);
     for (size_t i = 0; i < l->n_ifaces; i++) { free(l->ifaces[i]); }
     free(l->group_id);
-    free(l->sub4);
-    free(l->sub6);
+    firc_nf_subnets_clear(&l->subs);
     firc_nf_devices_clear(&l->dev);
     free(l);
 }
@@ -364,69 +360,277 @@ firc_err_t firc_ipset_to_link_build_rules(firc_ipt_t *ipt, const char *chain_nam
                                               NULL);
 }
 
+static firc_err_t build_subnet_rules_split(firc_ipt_t *ipt, const char *chain_name, uint32_t mark,
+                                           const firc_nf_subnets_t *s, const firc_nf_devices_t *dev);
+
 static firc_err_t build_iptables_rules(firc_ipset_to_link_t *l, firc_ipt_t *ipt) {
     firc_err_t err = firc_ipset_to_link_build_rules_list(ipt, l->chain_name, (const char *const *)l->ifaces,
                                                          l->n_ifaces, l->mark, l->mark_field,
                                                          l->snap ? l->snap(l->snap_ud) : NULL, l->group_id,
                                                          &l->dev);
     if (err != FIRC_OK) { return err; }
-    return firc_ipset_to_link_build_subnet_rules_dev(ipt, l->chain_name, l->mark, l->sub4, l->n_sub4,
-                                                     l->sub6, l->n_sub6, &l->dev);
+    return build_subnet_rules_split(ipt, l->chain_name, l->mark, &l->subs, &l->dev);
 }
 
-static firc_err_t bare_of(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const firc_ipv6_subnet_t *sub6,
-                          size_t n_sub6, uint8_t family, firc_nf_prefixes_t *out);
-
-static firc_err_t bare_print4(const firc_ipv4_subnet_t *v4, size_t n4, firc_nf_print_t *out);
-
-static bool subnets_equal(const firc_ipset_to_link_t *l, const firc_ipv4_subnet_t *v4, size_t n4,
-                          const firc_ipv6_subnet_t *v6, size_t n6) {
-    return n4 == l->n_sub4 && n6 == l->n_sub6 &&
-           (n4 == 0 || memcmp(v4, l->sub4, n4 * sizeof(*v4)) == 0) &&
-           (n6 == 0 || memcmp(v6, l->sub6, n6 * sizeof(*v6)) == 0);
+static bool subnet4_can_store_bare(const firc_ipv4_subnet_t *s) {
+    return firc_subnet4_is_bare(s) && s->ports[0] == '\0';
 }
 
-static firc_err_t replace_subnets(firc_ipset_to_link_t *l, firc_ipv4_subnet_t *v4, size_t n4,
-                                  firc_ipv6_subnet_t *v6, size_t n6) {
-    firc_nf_print_t print4;
-    firc_err_t err = bare_print4(v4, n4, &print4);
+static bool subnet6_can_store_bare(const firc_ipv6_subnet_t *s) {
+    return firc_subnet6_is_bare(s) && s->ports[0] == '\0';
+}
+
+void firc_nf_subnets_clear(firc_nf_subnets_t *s) {
+    if (!s) { return; }
+    free(s->bare4);
+    free(s->bare6);
+    free(s->full4);
+    free(s->full6);
+    memset(s, 0, sizeof(*s));
+}
+
+static firc_err_t grow_array(void **ptr, size_t *cap, size_t elem_size, size_t need) {
+    if (need <= *cap) { return FIRC_OK; }
+    size_t max_elems = SIZE_MAX / elem_size;
+    if (need > max_elems) { return FIRC_ERR_NOMEM; }
+    size_t next = *cap;
+    if (next == 0) {
+        next = 16;
+    } else if (next < 4096) {
+        next = next <= max_elems / 2 ? next * 2 : max_elems;
+    } else {
+        size_t add = next / 2;
+        next = add <= max_elems - next ? next + add : max_elems;
+    }
+    if (next < need) { next = need; }
+    void *grown = realloc(*ptr, next * elem_size);
+    if (!grown) { return FIRC_ERR_NOMEM; }
+    *ptr = grown;
+    *cap = next;
+    return FIRC_OK;
+}
+
+static firc_err_t reserve_exact(void **ptr, size_t *cap, size_t elem_size, size_t want) {
+    if (want <= *cap) { return FIRC_OK; }
+    if (want > SIZE_MAX / elem_size) { return FIRC_ERR_NOMEM; }
+    void *grown = realloc(*ptr, want * elem_size);
+    if (!grown) { return FIRC_ERR_NOMEM; }
+    *ptr = grown;
+    *cap = want;
+    return FIRC_OK;
+}
+
+static void shrink_array(void **ptr, size_t n, size_t *cap, size_t elem_size) {
+    if (n == 0) {
+        free(*ptr);
+        *ptr = NULL;
+        *cap = 0;
+        return;
+    }
+    if (n >= *cap) { return; }
+    void *shrunk = realloc(*ptr, n * elem_size);
+    if (shrunk) {
+        *ptr = shrunk;
+        *cap = n;
+    }
+}
+
+static void shrink_split(firc_nf_subnets_t *s) {
+    shrink_array((void **)&s->bare4, s->n_bare4, &s->cap_bare4, sizeof(*s->bare4));
+    shrink_array((void **)&s->bare6, s->n_bare6, &s->cap_bare6, sizeof(*s->bare6));
+    shrink_array((void **)&s->full4, s->n_full4, &s->cap_full4, sizeof(*s->full4));
+    shrink_array((void **)&s->full6, s->n_full6, &s->cap_full6, sizeof(*s->full6));
+}
+
+firc_err_t firc_nf_subnets_reserve(firc_nf_subnets_t *s, size_t bare4, size_t full4, size_t bare6, size_t full6) {
+    if (!s) { return FIRC_ERR_INVAL; }
+    if (reserve_exact((void **)&s->bare4, &s->cap_bare4, sizeof(*s->bare4), bare4) != FIRC_OK ||
+        reserve_exact((void **)&s->full4, &s->cap_full4, sizeof(*s->full4), full4) != FIRC_OK ||
+        reserve_exact((void **)&s->bare6, &s->cap_bare6, sizeof(*s->bare6), bare6) != FIRC_OK ||
+        reserve_exact((void **)&s->full6, &s->cap_full6, sizeof(*s->full6), full6) != FIRC_OK) {
+        return FIRC_ERR_NOMEM;
+    }
+    return FIRC_OK;
+}
+
+firc_err_t firc_nf_subnets_push4(firc_nf_subnets_t *s, const firc_ipv4_subnet_t *sub) {
+    if (!s || !sub) { return FIRC_ERR_INVAL; }
+    if (subnet4_can_store_bare(sub)) {
+        firc_err_t err = grow_array((void **)&s->bare4, &s->cap_bare4, sizeof(*s->bare4), s->n_bare4 + 1);
+        if (err != FIRC_OK) { return err; }
+        firc_nf_bare4_t *dst = &s->bare4[s->n_bare4++];
+        dst->cidr = sub->cidr;
+        memcpy(dst->addr, sub->addr, sizeof(dst->addr));
+        return FIRC_OK;
+    }
+    firc_err_t err = grow_array((void **)&s->full4, &s->cap_full4, sizeof(*s->full4), s->n_full4 + 1);
     if (err != FIRC_OK) { return err; }
-    firc_nf_prefixes_t bare6 = {0};
-    err = bare_of(NULL, 0, v6, n6, 6, &bare6);
+    s->full4[s->n_full4++] = *sub;
+    return FIRC_OK;
+}
+
+firc_err_t firc_nf_subnets_push6(firc_nf_subnets_t *s, const firc_ipv6_subnet_t *sub) {
+    if (!s || !sub) { return FIRC_ERR_INVAL; }
+    if (subnet6_can_store_bare(sub)) {
+        firc_err_t err = grow_array((void **)&s->bare6, &s->cap_bare6, sizeof(*s->bare6), s->n_bare6 + 1);
+        if (err != FIRC_OK) { return err; }
+        firc_nf_bare6_t *dst = &s->bare6[s->n_bare6++];
+        dst->cidr = sub->cidr;
+        memcpy(dst->addr, sub->addr, sizeof(dst->addr));
+        return FIRC_OK;
+    }
+    firc_err_t err = grow_array((void **)&s->full6, &s->cap_full6, sizeof(*s->full6), s->n_full6 + 1);
+    if (err != FIRC_OK) { return err; }
+    s->full6[s->n_full6++] = *sub;
+    return FIRC_OK;
+}
+
+static bool full4_equal(const firc_ipv4_subnet_t *a, const firc_ipv4_subnet_t *b) {
+    return a->cidr == b->cidr && a->proto == b->proto &&
+           memcmp(a->addr, b->addr, sizeof(a->addr)) == 0 &&
+           strncmp(a->ports, b->ports, FIRC_PORTS_STR_MAX) == 0;
+}
+
+static bool full6_equal(const firc_ipv6_subnet_t *a, const firc_ipv6_subnet_t *b) {
+    return a->cidr == b->cidr && a->proto == b->proto &&
+           memcmp(a->addr, b->addr, sizeof(a->addr)) == 0 &&
+           strncmp(a->ports, b->ports, FIRC_PORTS_STR_MAX) == 0;
+}
+
+static bool subnets_equal_split(const firc_nf_subnets_t *a, const firc_nf_subnets_t *b) {
+    if (a->n_bare4 != b->n_bare4 || a->n_bare6 != b->n_bare6 ||
+        a->n_full4 != b->n_full4 || a->n_full6 != b->n_full6) {
+        return false;
+    }
+    if (a->n_bare4 > 0 && memcmp(a->bare4, b->bare4, a->n_bare4 * sizeof(*a->bare4)) != 0) { return false; }
+    if (a->n_bare6 > 0 && memcmp(a->bare6, b->bare6, a->n_bare6 * sizeof(*a->bare6)) != 0) { return false; }
+    for (size_t i = 0; i < a->n_full4; i++) {
+        if (!full4_equal(&a->full4[i], &b->full4[i])) { return false; }
+    }
+    for (size_t i = 0; i < a->n_full6; i++) {
+        if (!full6_equal(&a->full6[i], &b->full6[i])) { return false; }
+    }
+    return true;
+}
+
+static bool subnets_equal_flat(const firc_nf_subnets_t *a, const firc_ipv4_subnet_t *v4, size_t n4,
+                               const firc_ipv6_subnet_t *v6, size_t n6) {
+    if (n4 != a->n_bare4 + a->n_full4 || n6 != a->n_bare6 + a->n_full6) { return false; }
+    size_t ib4 = 0, if4 = 0;
+    for (size_t i = 0; i < n4; i++) {
+        if (subnet4_can_store_bare(&v4[i])) {
+            if (ib4 >= a->n_bare4 || v4[i].cidr != a->bare4[ib4].cidr ||
+                memcmp(v4[i].addr, a->bare4[ib4].addr, sizeof(a->bare4[ib4].addr)) != 0) {
+                return false;
+            }
+            ib4++;
+        } else {
+            if (if4 >= a->n_full4 || !full4_equal(&v4[i], &a->full4[if4])) { return false; }
+            if4++;
+        }
+    }
+    if (ib4 != a->n_bare4 || if4 != a->n_full4) { return false; }
+    size_t ib6 = 0, if6 = 0;
+    for (size_t i = 0; i < n6; i++) {
+        if (subnet6_can_store_bare(&v6[i])) {
+            if (ib6 >= a->n_bare6 || v6[i].cidr != a->bare6[ib6].cidr ||
+                memcmp(v6[i].addr, a->bare6[ib6].addr, sizeof(a->bare6[ib6].addr)) != 0) {
+                return false;
+            }
+            ib6++;
+        } else {
+            if (if6 >= a->n_full6 || !full6_equal(&v6[i], &a->full6[if6])) { return false; }
+            if6++;
+        }
+    }
+    return ib6 == a->n_bare6 && if6 == a->n_full6;
+}
+
+static firc_err_t split_from_flat(const firc_ipv4_subnet_t *v4, size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
+                                  firc_nf_subnets_t *out) {
+    memset(out, 0, sizeof(*out));
+    size_t nb4 = 0, nf4 = 0, nb6 = 0, nf6 = 0;
+    for (size_t i = 0; i < n4; i++) {
+        if (subnet4_can_store_bare(&v4[i])) { nb4++; } else { nf4++; }
+    }
+    for (size_t i = 0; i < n6; i++) {
+        if (subnet6_can_store_bare(&v6[i])) { nb6++; } else { nf6++; }
+    }
+    firc_err_t err = firc_nf_subnets_reserve(out, nb4, nf4, nb6, nf6);
+    if (err != FIRC_OK) {
+        firc_nf_subnets_clear(out);
+        return err;
+    }
+    for (size_t i = 0; i < n4; i++) {
+        if (subnet4_can_store_bare(&v4[i])) {
+            firc_nf_bare4_t *dst = &out->bare4[out->n_bare4++];
+            dst->cidr = v4[i].cidr;
+            memcpy(dst->addr, v4[i].addr, sizeof(dst->addr));
+        } else {
+            out->full4[out->n_full4++] = v4[i];
+        }
+    }
+    for (size_t i = 0; i < n6; i++) {
+        if (subnet6_can_store_bare(&v6[i])) {
+            firc_nf_bare6_t *dst = &out->bare6[out->n_bare6++];
+            dst->cidr = v6[i].cidr;
+            memcpy(dst->addr, v6[i].addr, sizeof(dst->addr));
+        } else {
+            out->full6[out->n_full6++] = v6[i];
+        }
+    }
+    return FIRC_OK;
+}
+
+static firc_err_t bare_print4_split(const firc_nf_subnets_t *s, firc_nf_print_t *out);
+static firc_err_t bare_print6_split(const firc_nf_subnets_t *s, firc_nf_print_t *out);
+
+static firc_err_t replace_split(firc_ipset_to_link_t *l, firc_nf_subnets_t *s) {
+    firc_nf_print_t print4, print6;
+    firc_err_t err = bare_print4_split(s, &print4);
+    if (err != FIRC_OK) { return err; }
+    err = bare_print6_split(s, &print6);
     if (err != FIRC_OK) { return err; }
     l->bare_print[0] = print4;
-    l->bare_print[1] = firc_nf_prefixes_print(&bare6);
-    firc_nf_prefixes_clear(&bare6);
-    free(l->sub4);
-    free(l->sub6);
-    l->sub4 = v4;
-    l->n_sub4 = n4;
-    l->sub6 = v6;
-    l->n_sub6 = n6;
+    l->bare_print[1] = print6;
+    firc_nf_subnets_clear(&l->subs);
+    l->subs = *s;
+    memset(s, 0, sizeof(*s));
     return FIRC_OK;
+}
+
+firc_err_t firc_ipset_to_link_take_split(firc_ipset_to_link_t *l, firc_nf_subnets_t *s, bool *changed) {
+    if (changed) { *changed = false; }
+    if (!l || !s || (s->n_bare4 && !s->bare4) || (s->n_bare6 && !s->bare6) ||
+        (s->n_full4 && !s->full4) || (s->n_full6 && !s->full6)) {
+        return FIRC_ERR_INVAL;
+    }
+    if (subnets_equal_split(&l->subs, s)) { return FIRC_OK; }
+    firc_err_t err = replace_split(l, s);
+    if (err == FIRC_OK) {
+        shrink_split(&l->subs);
+        if (changed) { *changed = true; }
+    }
+    return err;
 }
 
 firc_err_t firc_ipset_to_link_set_subnets(firc_ipset_to_link_t *l, const firc_ipv4_subnet_t *v4,
                                           size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
                                           bool *changed) {
-    if (!l) { return FIRC_ERR_INVAL; }
-    bool same = subnets_equal(l, v4, n4, v6, n6);
-    if (changed) { *changed = !same; }
-    if (same) { return FIRC_OK; }
+    if (changed) { *changed = false; }
+    if (!l || (n4 && !v4) || (n6 && !v6)) { return FIRC_ERR_INVAL; }
+    if (subnets_equal_flat(&l->subs, v4, n4, v6, n6)) { return FIRC_OK; }
 
-    firc_ipv4_subnet_t *c4 = n4 ? malloc(n4 * sizeof(*c4)) : NULL;
-    firc_ipv6_subnet_t *c6 = n6 ? malloc(n6 * sizeof(*c6)) : NULL;
-    firc_err_t err = FIRC_ERR_NOMEM;
-    if ((!n4 || c4) && (!n6 || c6)) {
-        if (n4) { memcpy(c4, v4, n4 * sizeof(*c4)); }
-        if (n6) { memcpy(c6, v6, n6 * sizeof(*c6)); }
-        err = replace_subnets(l, c4, n4, c6, n6);
-    }
+    firc_nf_subnets_t s;
+    firc_err_t err = split_from_flat(v4, n4, v6, n6, &s);
+    if (err != FIRC_OK) { return err; }
+    err = replace_split(l, &s);
     if (err != FIRC_OK) {
-        free(c4);
-        free(c6);
+        firc_nf_subnets_clear(&s);
+        return err;
     }
-    return err;
+    if (changed) { *changed = true; }
+    return FIRC_OK;
 }
 
 firc_err_t firc_ipset_to_link_take_subnets(firc_ipset_to_link_t *l, firc_ipv4_subnet_t **v4,
@@ -434,15 +638,22 @@ firc_err_t firc_ipset_to_link_take_subnets(firc_ipset_to_link_t *l, firc_ipv4_su
                                            bool *changed) {
     if (changed) { *changed = false; }
     if (!l || !v4 || !v6 || (n4 && !*v4) || (n6 && !*v6)) { return FIRC_ERR_INVAL; }
-    if (subnets_equal(l, *v4, n4, *v6, n6)) { return FIRC_OK; }
+    if (subnets_equal_flat(&l->subs, *v4, n4, *v6, n6)) { return FIRC_OK; }
 
-    firc_err_t err = replace_subnets(l, *v4, n4, *v6, n6);
-    if (err == FIRC_OK) {
-        *v4 = NULL;
-        *v6 = NULL;
-        if (changed) { *changed = true; }
+    firc_nf_subnets_t s;
+    firc_err_t err = split_from_flat(*v4, n4, *v6, n6, &s);
+    if (err != FIRC_OK) { return err; }
+    err = replace_split(l, &s);
+    if (err != FIRC_OK) {
+        firc_nf_subnets_clear(&s);
+        return err;
     }
-    return err;
+    free(*v4);
+    free(*v6);
+    *v4 = NULL;
+    *v6 = NULL;
+    if (changed) { *changed = true; }
+    return FIRC_OK;
 }
 
 static void mask_prefix(uint8_t *addr, unsigned cidr, size_t len) {
@@ -490,7 +701,22 @@ firc_err_t firc_nf_prefixes_of(const firc_ipv4_subnet_t *v4, size_t n4, const fi
 }
 
 firc_err_t firc_ipset_to_link_prefixes(const firc_ipset_to_link_t *l, firc_nf_prefixes_t *out) {
-    return firc_nf_prefixes_of(l->sub4, l->n_sub4, l->sub6, l->n_sub6, out);
+    out->v = NULL;
+    out->n = 0;
+    const firc_nf_subnets_t *s = &l->subs;
+    size_t n = s->n_bare4 + s->n_full4 + s->n_bare6 + s->n_full6;
+    if (n == 0) { return FIRC_OK; }
+    firc_nf_prefix_t *v = calloc(n, sizeof(*v));
+    if (v == NULL) { return FIRC_ERR_NOMEM; }
+    size_t k = 0;
+    for (size_t i = 0; i < s->n_bare4; i++) { put_prefix(&v[k++], 4, s->bare4[i].addr, 4, s->bare4[i].cidr, 32); }
+    for (size_t i = 0; i < s->n_full4; i++) { put_prefix(&v[k++], 4, s->full4[i].addr, 4, s->full4[i].cidr, 32); }
+    for (size_t i = 0; i < s->n_bare6; i++) { put_prefix(&v[k++], 6, s->bare6[i].addr, 16, s->bare6[i].cidr, 128); }
+    for (size_t i = 0; i < s->n_full6; i++) { put_prefix(&v[k++], 6, s->full6[i].addr, 16, s->full6[i].cidr, 128); }
+    qsort(v, n, sizeof(*v), prefix_cmp);
+    out->v = v;
+    out->n = n;
+    return FIRC_OK;
 }
 
 bool firc_subnet4_is_bare(const firc_ipv4_subnet_t *s) {
@@ -509,29 +735,35 @@ firc_nf_print_t firc_ipset_to_link_bare_print(const firc_ipset_to_link_t *l, uin
     return family == 4 ? l->bare_print[0] : family == 6 ? l->bare_print[1] : (firc_nf_print_t){0, 0};
 }
 
-static firc_err_t bare_of(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const firc_ipv6_subnet_t *sub6,
-                          size_t n_sub6, uint8_t family, firc_nf_prefixes_t *out) {
+static firc_err_t bare_of_split(const firc_nf_subnets_t *s, uint8_t family, firc_nf_prefixes_t *out) {
     out->v = NULL;
     out->n = 0;
     if (family != 4 && family != 6) { return FIRC_ERR_INVAL; }
-    size_t k = 0;
+    size_t k = family == 4 ? s->n_bare4 : s->n_bare6;
     if (family == 4) {
-        for (size_t i = 0; i < n_sub4; i++) { k += firc_subnet4_is_bare(&sub4[i]); }
+        for (size_t i = 0; i < s->n_full4; i++) { k += firc_subnet4_is_bare(&s->full4[i]); }
     } else {
-        for (size_t i = 0; i < n_sub6; i++) { k += firc_subnet6_is_bare(&sub6[i]); }
+        for (size_t i = 0; i < s->n_full6; i++) { k += firc_subnet6_is_bare(&s->full6[i]); }
     }
-    firc_nf_prefix_t *v = k ? calloc(k, sizeof(*v)) : NULL;
-    if (k && v == NULL) { return FIRC_ERR_NOMEM; }
+    if (k == 0) { return FIRC_OK; }
+    firc_nf_prefix_t *v = calloc(k, sizeof(*v));
+    if (v == NULL) { return FIRC_ERR_NOMEM; }
     firc_nf_prefixes_t bare = {.v = v, .n = 0};
     if (family == 4) {
-        for (size_t i = 0; i < n_sub4; i++) {
-            if (!firc_subnet4_is_bare(&sub4[i])) { continue; }
-            put_prefix(&v[bare.n++], 4, sub4[i].addr, 4, sub4[i].cidr, 32);
+        for (size_t i = 0; i < s->n_bare4; i++) {
+            put_prefix(&v[bare.n++], 4, s->bare4[i].addr, 4, s->bare4[i].cidr, 32);
+        }
+        for (size_t i = 0; i < s->n_full4; i++) {
+            if (!firc_subnet4_is_bare(&s->full4[i])) { continue; }
+            put_prefix(&v[bare.n++], 4, s->full4[i].addr, 4, s->full4[i].cidr, 32);
         }
     } else {
-        for (size_t i = 0; i < n_sub6; i++) {
-            if (!firc_subnet6_is_bare(&sub6[i])) { continue; }
-            put_prefix(&v[bare.n++], 6, sub6[i].addr, 16, sub6[i].cidr, 128);
+        for (size_t i = 0; i < s->n_bare6; i++) {
+            put_prefix(&v[bare.n++], 6, s->bare6[i].addr, 16, s->bare6[i].cidr, 128);
+        }
+        for (size_t i = 0; i < s->n_full6; i++) {
+            if (!firc_subnet6_is_bare(&s->full6[i])) { continue; }
+            put_prefix(&v[bare.n++], 6, s->full6[i].addr, 16, s->full6[i].cidr, 128);
         }
     }
     if (bare.n > 1) { qsort(v, bare.n, sizeof(*v), prefix_cmp); }
@@ -546,7 +778,7 @@ static firc_err_t bare_of(const firc_ipv4_subnet_t *sub4, size_t n_sub4, const f
 
 firc_err_t firc_ipset_to_link_bare(const firc_ipset_to_link_t *l, uint8_t family, firc_nf_prefixes_t *out) {
     g_bare_builds++;
-    return bare_of(l->sub4, l->n_sub4, l->sub6, l->n_sub6, family, out);
+    return bare_of_split(&l->subs, family, out);
 }
 
 static const uint64_t prefix_hash_init = UINT64_C(0xcbf29ce484222325);
@@ -566,32 +798,68 @@ firc_nf_print_t firc_nf_prefixes_print(const firc_nf_prefixes_t *p) {
     return (firc_nf_print_t){.n = p->n, .hash = h};
 }
 
-typedef struct prefix4_key {
-    uint8_t cidr;
-    uint8_t addr[4];
-} prefix4_key_t;
-
-_Static_assert(sizeof(prefix4_key_t) == 5, "IPv4 fingerprint keys are five bytes");
-
-static int prefix4_key_cmp(const void *a, const void *b) {
-    return memcmp(a, b, sizeof(prefix4_key_t));
+static int bare4_key_cmp(const void *a, const void *b) {
+    return memcmp(a, b, sizeof(firc_nf_bare4_t));
 }
 
-static firc_err_t bare_print4(const firc_ipv4_subnet_t *v4, size_t n4, firc_nf_print_t *out) {
-    size_t n = 0;
-    for (size_t i = 0; i < n4; i++) { n += firc_subnet4_is_bare(&v4[i]); }
-    prefix4_key_t *keys = n ? calloc(n, sizeof(*keys)) : NULL;
-    if (n && !keys) { return FIRC_ERR_NOMEM; }
+static int bare6_key_cmp(const void *a, const void *b) {
+    return memcmp(a, b, sizeof(firc_nf_bare6_t));
+}
+
+static firc_err_t bare_print4_split(const firc_nf_subnets_t *s, firc_nf_print_t *out) {
+    size_t n = s->n_bare4;
+    for (size_t i = 0; i < s->n_full4; i++) { n += firc_subnet4_is_bare(&s->full4[i]); }
+    if (n == 0) {
+        *out = (firc_nf_print_t){.n = 0, .hash = prefix_hash_init};
+        return FIRC_OK;
+    }
+    firc_nf_bare4_t *keys = malloc(n * sizeof(*keys));
+    if (!keys) { return FIRC_ERR_NOMEM; }
     size_t k = 0;
-    for (size_t i = 0; i < n4; i++) {
-        if (!firc_subnet4_is_bare(&v4[i])) { continue; }
-        keys[k].cidr = prefix_address(keys[k].addr, v4[i].addr, sizeof(keys[k].addr), v4[i].cidr, 32);
+    for (size_t i = 0; i < s->n_bare4; i++) {
+        keys[k].cidr = prefix_address(keys[k].addr, s->bare4[i].addr, sizeof(keys[k].addr), s->bare4[i].cidr, 32);
         k++;
     }
-    if (n > 1) { qsort(keys, n, sizeof(*keys), prefix4_key_cmp); }
+    for (size_t i = 0; i < s->n_full4; i++) {
+        if (!firc_subnet4_is_bare(&s->full4[i])) { continue; }
+        keys[k].cidr = prefix_address(keys[k].addr, s->full4[i].addr, sizeof(keys[k].addr), s->full4[i].cidr, 32);
+        k++;
+    }
+    if (n > 1) { qsort(keys, n, sizeof(*keys), bare4_key_cmp); }
     firc_nf_print_t print = {.n = 0, .hash = prefix_hash_init};
     for (size_t i = 0; i < n; i++) {
-        if (i > 0 && prefix4_key_cmp(&keys[i - 1], &keys[i]) == 0) { continue; }
+        if (i > 0 && bare4_key_cmp(&keys[i - 1], &keys[i]) == 0) { continue; }
+        print.hash = prefix_hash_add(print.hash, keys[i].cidr, keys[i].addr, sizeof(keys[i].addr));
+        print.n++;
+    }
+    free(keys);
+    *out = print;
+    return FIRC_OK;
+}
+
+static firc_err_t bare_print6_split(const firc_nf_subnets_t *s, firc_nf_print_t *out) {
+    size_t n = s->n_bare6;
+    for (size_t i = 0; i < s->n_full6; i++) { n += firc_subnet6_is_bare(&s->full6[i]); }
+    if (n == 0) {
+        *out = (firc_nf_print_t){.n = 0, .hash = prefix_hash_init};
+        return FIRC_OK;
+    }
+    firc_nf_bare6_t *keys = malloc(n * sizeof(*keys));
+    if (!keys) { return FIRC_ERR_NOMEM; }
+    size_t k = 0;
+    for (size_t i = 0; i < s->n_bare6; i++) {
+        keys[k].cidr = prefix_address(keys[k].addr, s->bare6[i].addr, sizeof(keys[k].addr), s->bare6[i].cidr, 128);
+        k++;
+    }
+    for (size_t i = 0; i < s->n_full6; i++) {
+        if (!firc_subnet6_is_bare(&s->full6[i])) { continue; }
+        keys[k].cidr = prefix_address(keys[k].addr, s->full6[i].addr, sizeof(keys[k].addr), s->full6[i].cidr, 128);
+        k++;
+    }
+    if (n > 1) { qsort(keys, n, sizeof(*keys), bare6_key_cmp); }
+    firc_nf_print_t print = {.n = 0, .hash = prefix_hash_init};
+    for (size_t i = 0; i < n; i++) {
+        if (i > 0 && bare6_key_cmp(&keys[i - 1], &keys[i]) == 0) { continue; }
         print.hash = prefix_hash_add(print.hash, keys[i].cidr, keys[i].addr, sizeof(keys[i].addr));
         print.n++;
     }
@@ -854,6 +1122,53 @@ static firc_err_t emit_subnet_rule(firc_ipt_t *ipt, const char *chain, const cha
     const char *save[] = {"-j", "CONNMARK", "--save-mark", "--nfmask", "0x40ff0000", "--ctmask", "0x40ff0000"};
     for (size_t i = 0; i < 7; i++) { cm[nc++] = save[i]; }
     return firc_ipt_append(ipt, "mangle", chain, cm, nc);
+}
+
+static firc_err_t build_subnet_rules_split(firc_ipt_t *ipt, const char *chain_name, uint32_t mark,
+                                           const firc_nf_subnets_t *s, const firc_nf_devices_t *dev) {
+    if (!ipt) { return FIRC_OK; }
+    bool with_dev = dev != NULL && dev->active;
+    char dchain[128];
+    if (with_dev && firc_ipset_to_link_devices_chain_of(chain_name, dchain, sizeof(dchain)) != FIRC_OK) {
+        return FIRC_ERR_INVAL;
+    }
+    char mark_str[32];
+    snprintf(mark_str, sizeof(mark_str), "0x%x/0x%x", mark, FIRC_MARK_WRITE_MASK);
+    bool is6 = firc_ipt_proto(ipt) == FIRC_IPT_PROTO_IPV6;
+    size_t n_full = is6 ? s->n_full6 : s->n_full4;
+    bool any_bare = (is6 ? s->n_bare6 : s->n_bare4) > 0;
+    for (size_t i = 0; i < n_full; i++) {
+        /* Ports without a protocol would mark every port. */
+        if ((is6 ? s->full6[i].proto : s->full4[i].proto) == 0 &&
+            (is6 ? s->full6[i].ports : s->full4[i].ports)[0] != '\0') {
+            return FIRC_ERR_INVAL;
+        }
+    }
+    const char *jump = with_dev ? dchain : NULL;
+    if (any_bare) {
+        char set[FIRC_SET_NAME_MAX];
+        firc_err_t err = firc_ipset_to_link_set_name_of(chain_name, is6 ? 6 : 4, false, set, sizeof(set));
+        if (err != FIRC_OK) { return err; }
+        const char *dst[] = {"-m", "set", "--match-set", set, "dst"};
+        err = emit_subnet_rule(ipt, chain_name, NULL, 0, dst, 5, 0, "", mark_str, jump);
+        if (err != FIRC_OK) { return err; }
+    }
+    char addr[INET6_ADDRSTRLEN], cidr[64];
+    for (size_t i = 0; i < n_full; i++) {
+        const void *raw = is6 ? (const void *)s->full6[i].addr : (const void *)s->full4[i].addr;
+        unsigned prefix = is6 ? s->full6[i].cidr : s->full4[i].cidr;
+        if (inet_ntop(is6 ? AF_INET6 : AF_INET, raw, addr, sizeof(addr)) == NULL) {
+            return FIRC_ERR_INVAL;
+        }
+        snprintf(cidr, sizeof(cidr), "%s/%u", addr, prefix);
+        const char *dst[] = {"-d", cidr};
+        firc_err_t err = emit_subnet_rule(ipt, chain_name, dst, prefix != 0 ? 2 : 0, NULL, 0,
+                                          is6 ? s->full6[i].proto : s->full4[i].proto,
+                                          is6 ? s->full6[i].ports : s->full4[i].ports,
+                                          mark_str, jump);
+        if (err != FIRC_OK) { return err; }
+    }
+    return FIRC_OK;
 }
 
 firc_err_t firc_ipset_to_link_build_subnet_rules_dev(firc_ipt_t *ipt, const char *chain_name, uint32_t mark,

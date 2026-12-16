@@ -1685,6 +1685,115 @@ TEST taking_subnets_consumes_only_a_changed_set(void)
     PASS();
 }
 
+/* Catches: split storage dropping ports/proto//0, breaking full order, losing INVAL prescan, or leaking ownership. */
+TEST split_subnets_preserve_classification_order_validation_and_ownership(void)
+{
+    firc_fake_ipt_t *f4 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
+    firc_fake_ipt_t *f6 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
+    firc_ipt_t *ipt4 = firc_ipt_new(firc_fake_ipt_as_xt(f4), "FIRC_");
+    firc_ipt_t *ipt6 = firc_ipt_new(firc_fake_ipt_as_xt(f6), "FIRC_");
+    firc_fake_xt_set(firc_fake_ipt_xt(f4), "FIRC_spS4", 1);
+    firc_fake_xt_set(firc_fake_ipt_xt(f6), "FIRC_spS6", 2);
+    firc_ipset_to_link_t *l = firc_ipset_to_link_new("FIRC_sp", "nwg0", ipt4, ipt6, NULL, 100, NULL, "sp", NULL, NULL);
+    ASSERT(l != NULL);
+
+    const firc_ipv4_subnet_t v4[] = {
+        {.addr = {10, 2, 0, 3}, .cidr = 16},
+        {.addr = {10, 9, 0, 0}, .cidr = 16, .proto = IPPROTO_TCP, .ports = "443"},
+        {.addr = {10, 1, 0, 0}, .cidr = 16},
+        {.addr = {0, 0, 0, 0}, .cidr = 0},
+        {.addr = {192, 168, 1, 0}, .cidr = 24, .proto = IPPROTO_UDP, .ports = "53,1000:2000"},
+        {.addr = {10, 1, 0, 0}, .cidr = 16},
+    };
+    const firc_ipv6_subnet_t v6[] = {
+        {.addr = {0x20, 0x01, 0x0d, 0xb8}, .cidr = 32},
+        {.addr = {0xfd, 0, 0, 0}, .cidr = 8, .proto = IPPROTO_TCP, .ports = "80,443"},
+        {.cidr = 0},
+    };
+
+    firc_nf_subnets_t s = {0};
+    for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) {
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push4(&s, &v4[i]));
+    }
+    for (size_t i = 0; i < sizeof(v6) / sizeof(v6[0]); i++) {
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push6(&s, &v6[i]));
+    }
+    ASSERT_EQ_FMT((size_t)3, s.n_bare4, "%zu");
+    ASSERT_EQ_FMT((size_t)3, s.n_full4, "%zu");
+    ASSERT_EQ_FMT((size_t)1, s.n_bare6, "%zu");
+    ASSERT_EQ_FMT((size_t)2, s.n_full6, "%zu");
+
+    bool changed = false;
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_take_split(l, &s, &changed));
+    ASSERT(changed && s.bare4 == NULL && s.full4 == NULL && s.bare6 == NULL && s.full6 == NULL);
+
+    /* Identical split with trailing garbage past NUL in ports compares equal and keeps caller ownership. */
+    firc_nf_subnets_t eq = {0};
+    for (size_t i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) {
+        firc_ipv4_subnet_t copy = v4[i];
+        if (copy.ports[0] != '\0') {
+            size_t len = strlen(copy.ports);
+            memset(copy.ports + len + 1, 0x5a, sizeof(copy.ports) - len - 1);
+        }
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push4(&eq, &copy));
+    }
+    for (size_t i = 0; i < sizeof(v6) / sizeof(v6[0]); i++) {
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push6(&eq, &v6[i]));
+    }
+    changed = true;
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_take_split(l, &eq, &changed));
+    ASSERT(!changed && eq.bare4 != NULL && eq.full4 != NULL && eq.bare6 != NULL && eq.full6 != NULL);
+    firc_nf_subnets_clear(&eq);
+
+    /* prefixes() matches firc_nf_prefixes_of() bit-for-bit, preserving duplicates and order. */
+    firc_nf_prefixes_t got = {0}, want = {0};
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_prefixes(l, &got));
+    ASSERT_EQ(FIRC_OK, firc_nf_prefixes_of(v4, sizeof(v4) / sizeof(v4[0]), v6, sizeof(v6) / sizeof(v6[0]), &want));
+    ASSERT_EQ_FMT(want.n, got.n, "%zu");
+    ASSERT_MEM_EQ(want.v, got.v, want.n * sizeof(*want.v));
+    firc_nf_prefixes_clear(&got);
+    firc_nf_prefixes_clear(&want);
+
+    /* Noncanonical bare (10.2.0.3/16) vs canonical (10.2.0.0/16): A0 preserves upstream changed=true and same print. */
+    const firc_ipv4_subnet_t nc1 = {.addr = {10, 2, 0, 3}, .cidr = 16};
+    const firc_ipv4_subnet_t nc2 = {.addr = {10, 2, 0, 0}, .cidr = 16};
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, &nc1, 1, NULL, 0, &changed));
+    ASSERT(changed);
+    firc_nf_print_t p_nc1 = firc_ipset_to_link_bare_print(l, 4);
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, &nc2, 1, NULL, 0, &changed));
+    ASSERTm("A0 keeps upstream changed=true when noncanonical host bits change", changed);
+    ASSERT(firc_ipset_to_link_bare_print(l, 4).hash == p_nc1.hash);
+
+    /* Duplicate bare count change: [A, A] vs [A] reports changed=true and keeps prefixes() count. */
+    const firc_ipv4_subnet_t dup[] = {nc2, nc2};
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, dup, 2, NULL, 0, &changed));
+    ASSERT(changed);
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_prefixes(l, &got));
+    ASSERT_EQ_FMT((size_t)2, got.n, "%zu");
+    firc_nf_prefixes_clear(&got);
+
+    /* proto == 0 with non-empty ports stays in full and causes stage to return INVAL before emitting any rule. */
+    const firc_ipv4_subnet_t bad[] = {
+        {.addr = {10, 1, 0, 0}, .cidr = 16},
+        {.addr = {10, 2, 0, 0}, .cidr = 16, .proto = 0, .ports = "443"},
+    };
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, bad, 2, NULL, 0, &changed));
+    ASSERT(changed);
+    ASSERT_EQ(FIRC_OK, firc_netfilter_register_base_chains(ipt4, ipt6));
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_ipset_to_link_stage_for_test(l));
+
+    /* Invalid take_split arguments leave changed=false and return INVAL. */
+    firc_nf_subnets_t inv = {.bare4 = NULL, .n_bare4 = 1};
+    changed = true;
+    ASSERT_EQ(FIRC_ERR_INVAL, firc_ipset_to_link_take_split(l, &inv, &changed));
+    ASSERT(!changed);
+
+    firc_ipset_to_link_free(l);
+    firc_ipt_free(ipt4);
+    firc_ipt_free(ipt6);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv)
@@ -1732,6 +1841,7 @@ int main(int argc, char **argv)
     RUN_TEST(bare_lists_are_sorted_unique_and_per_family);
     RUN_TEST(a_link_prints_its_bare_prefixes_when_it_takes_them);
     RUN_TEST(taking_subnets_consumes_only_a_changed_set);
+    RUN_TEST(split_subnets_preserve_classification_order_validation_and_ownership);
     RUN_TEST(a_print_is_the_same_for_the_same_set_in_any_input_order);
     RUN_TEST(a_print_of_v6_prefixes_hashes_all_sixteen_bytes);
     RUN_TEST(a_print_differs_for_one_swapped_prefix_of_equal_count);

@@ -1014,6 +1014,236 @@ TEST adding_many_wildcards_reallocates_logarithmically(void) {
     PASS();
 }
 
+/* Catches: bare CIDR rules stored in 198 B structs or collected with per-rule realloc(+1). */
+TEST syncing_many_bare_subnets_is_compact_and_avoids_linear_reallocs(void) {
+    enum { N = 4096 };
+    firc_fake_ipt_t *f4 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
+    firc_ipt_t *ipt4 = firc_ipt_new(firc_fake_ipt_as_xt(f4), "FIRC_");
+    firc_netfilter_register_base_chains(ipt4, NULL);
+    firc_rtnl_t *rtnl = NULL;
+    fake_rtnl_t *kernel = fake_rtnl_start(&rtnl);
+    ASSERT(kernel != NULL);
+    fake_rtnl_set_link_flags(kernel, 0x1 | 0x10);
+
+    firc_group_list_t list = {0};
+    firc_group_list_t *lists[] = {&list};
+    firc_sub_rules_init(&list.rules);
+    for (int i = 0; i < N; i++) {
+        char cidr[32];
+        snprintf(cidr, sizeof(cidr), "10.%d.%d.0/24", (i >> 8) & 0xff, i & 0xff);
+        firc_id_t id = {{(uint8_t)(i & 0xff), (uint8_t)((i >> 8) & 0xff), 1, 1}};
+        ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&list.rules, cidr, FIRC_RULE_SUBNET, true, id));
+    }
+    firc_group_t g = {
+        .id = {{9, 9, 9, 9}},
+        .name = "compact",
+        .iface = "lo",
+        .enable = true,
+        .lists = lists,
+        .n_lists = 1,
+    };
+    firc_ruleset_deps_t deps = {.ipt4 = ipt4, .rtnl = rtnl, .chain_prefix = "FIRC_", .start_idx = 100};
+    firc_ruleset_t *rs = firc_ruleset_new(&g, &deps);
+    ASSERT(rs != NULL);
+    const char *step = NULL;
+    g_largest = 0;
+    g_realloc_calls = 0;
+    ASSERT_EQ(FIRC_OK, firc_ruleset_enable(rs, &step));
+    size_t max_alloc = g_largest;
+    size_t reallocs = g_realloc_calls;
+    ASSERT_EQ_FMT((size_t)N, firc_ruleset_bare_print(rs, 4).n, "%zu");
+    ASSERTm("bare subnets must not allocate full 198-byte entries", max_alloc <= (size_t)N * 16u);
+    ASSERTm("subnet collection must not reallocate once per element", reallocs <= 32u);
+
+    ASSERT_EQ(FIRC_OK, firc_ruleset_disable(rs));
+    firc_ruleset_free(rs);
+    firc_sub_rules_free(&list.rules);
+    firc_rtnl_close(rtnl);
+    fake_rtnl_stop(kernel);
+    firc_ipt_free(ipt4);
+    PASS();
+}
+
+/* Catches: push4/push6 growing linearly when used without reserve. */
+TEST pushing_many_subnets_grows_geometrically(void) {
+    enum { N = 4096 };
+    firc_nf_subnets_t s = {0};
+    g_realloc_calls = 0;
+    for (int i = 0; i < N; i++) {
+        firc_ipv4_subnet_t b4 = {.addr = {10, (uint8_t)(i >> 8), (uint8_t)i, 0}, .cidr = 24};
+        firc_ipv6_subnet_t b6 = {.addr = {0x20, 1, (uint8_t)(i >> 8), (uint8_t)i}, .cidr = 64};
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push4(&s, &b4));
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push6(&s, &b6));
+    }
+    ASSERT_EQ_FMT((size_t)N, s.n_bare4, "%zu");
+    ASSERT_EQ_FMT((size_t)N, s.n_bare6, "%zu");
+    ASSERTm("geometric growth must stay O(log N) reallocs", g_realloc_calls > 0 && g_realloc_calls <= 32);
+    firc_nf_subnets_clear(&s);
+    PASS();
+}
+
+/* Catches: partial commit, lost ownership, or corrupted link state on any OOM in split/set/take/sync. */
+TEST split_subnets_and_ruleset_sync_are_atomic_on_every_oom(void) {
+    firc_ipset_to_link_t *l = firc_ipset_to_link_new("FIRC_o1", "nwg0", NULL, NULL, NULL,
+                                                     100, NULL, "o1", NULL, NULL);
+    ASSERT(l != NULL);
+    const firc_ipv4_subnet_t old4[] = {
+        {.addr = {10, 0, 0, 0}, .cidr = 8},
+        {.addr = {10, 9, 0, 0}, .cidr = 16, .proto = IPPROTO_TCP, .ports = "443"},
+    };
+    const firc_ipv6_subnet_t old6[] = {
+        {.addr = {0x20, 1}, .cidr = 16},
+        {.addr = {0xfd, 0}, .cidr = 8, .proto = IPPROTO_UDP, .ports = "53"},
+    };
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, old4, 2, old6, 2, NULL));
+    firc_nf_print_t p4 = firc_ipset_to_link_bare_print(l, 4);
+    firc_nf_print_t p6 = firc_ipset_to_link_bare_print(l, 6);
+
+    const firc_ipv4_subnet_t new4_tpl[] = {
+        {.addr = {11, 1, 0, 0}, .cidr = 16},
+        {.addr = {11, 2, 0, 0}, .cidr = 16, .proto = IPPROTO_TCP, .ports = "80,443"},
+    };
+    const firc_ipv6_subnet_t new6_tpl[] = {
+        {.addr = {0x20, 2}, .cidr = 16},
+        {.addr = {0xfd, 1}, .cidr = 8, .proto = IPPROTO_UDP, .ports = "51820"},
+    };
+
+    /* 1. Sweep every allocation in set_subnets */
+    long failed = 0;
+    for (long at = 0;; at++) {
+        bool changed = true;
+        arm(at);
+        firc_err_t err = firc_ipset_to_link_set_subnets(l, new4_tpl, 2, new6_tpl, 2, &changed);
+        disarm();
+        if (err == FIRC_OK) {
+            ASSERT(changed);
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, err);
+        ASSERT(!changed);
+        ASSERT(firc_ipset_to_link_bare_print(l, 4).hash == p4.hash);
+        ASSERT(firc_ipset_to_link_bare_print(l, 6).hash == p6.hash);
+        failed++;
+        ASSERT(at < 64);
+    }
+    ASSERT(failed >= 4);
+
+    /* Reset to old and sweep take_subnets */
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, old4, 2, old6, 2, NULL));
+    failed = 0;
+    for (long at = 0;; at++) {
+        firc_ipv4_subnet_t *t4 = malloc(sizeof(new4_tpl));
+        firc_ipv6_subnet_t *t6 = malloc(sizeof(new6_tpl));
+        ASSERT(t4 && t6);
+        memcpy(t4, new4_tpl, sizeof(new4_tpl));
+        memcpy(t6, new6_tpl, sizeof(new6_tpl));
+        firc_ipv4_subnet_t *orig4 = t4;
+        firc_ipv6_subnet_t *orig6 = t6;
+        bool changed = true;
+        arm(at);
+        firc_err_t err = firc_ipset_to_link_take_subnets(l, &t4, 2, &t6, 2, &changed);
+        disarm();
+        if (err == FIRC_OK) {
+            ASSERT(changed && t4 == NULL && t6 == NULL);
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, err);
+        ASSERT(!changed && t4 == orig4 && t6 == orig6);
+        ASSERT(firc_ipset_to_link_bare_print(l, 4).hash == p4.hash);
+        ASSERT(firc_ipset_to_link_bare_print(l, 6).hash == p6.hash);
+        free(t4);
+        free(t6);
+        failed++;
+        ASSERT(at < 64);
+    }
+    ASSERT(failed >= 4);
+
+    /* Reset to old and sweep take_split */
+    ASSERT_EQ(FIRC_OK, firc_ipset_to_link_set_subnets(l, old4, 2, old6, 2, NULL));
+    failed = 0;
+    for (long at = 0;; at++) {
+        firc_nf_subnets_t sp = {0};
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push4(&sp, &new4_tpl[0]));
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push4(&sp, &new4_tpl[1]));
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push6(&sp, &new6_tpl[0]));
+        ASSERT_EQ(FIRC_OK, firc_nf_subnets_push6(&sp, &new6_tpl[1]));
+        bool changed = true;
+        arm(at);
+        firc_err_t err = firc_ipset_to_link_take_split(l, &sp, &changed);
+        disarm();
+        if (err == FIRC_OK) {
+            ASSERT(changed && sp.bare4 == NULL && sp.full4 == NULL && sp.bare6 == NULL && sp.full6 == NULL);
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, err);
+        ASSERT(!changed && sp.bare4 != NULL && sp.full4 != NULL && sp.bare6 != NULL && sp.full6 != NULL);
+        ASSERT(firc_ipset_to_link_bare_print(l, 4).hash == p4.hash);
+        ASSERT(firc_ipset_to_link_bare_print(l, 6).hash == p6.hash);
+        firc_nf_subnets_clear(&sp);
+        failed++;
+        ASSERT(at < 64);
+    }
+    ASSERT(failed >= 2);
+    firc_ipset_to_link_free(l);
+
+    /* 4. Sweep firc_ruleset_sync end-to-end */
+    firc_fake_ipt_t *f4 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV4);
+    firc_fake_ipt_t *f6 = firc_fake_ipt_new(FIRC_IPT_PROTO_IPV6);
+    firc_ipt_t *ipt4 = firc_ipt_new(firc_fake_ipt_as_xt(f4), "FIRC_");
+    firc_ipt_t *ipt6 = firc_ipt_new(firc_fake_ipt_as_xt(f6), "FIRC_");
+    firc_netfilter_register_base_chains(ipt4, ipt6);
+    firc_rtnl_t *rtnl = NULL;
+    fake_rtnl_t *kernel = fake_rtnl_start(&rtnl);
+    ASSERT(kernel != NULL);
+    fake_rtnl_set_link_flags(kernel, 0x1 | 0x10);
+    firc_group_list_t list = {0};
+    firc_group_list_t *lists[] = {&list};
+    firc_sub_rules_init(&list.rules);
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&list.rules, "10.0.0.0/8", FIRC_RULE_SUBNET, true, (firc_id_t){{1}}));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&list.rules, "2001::/16", FIRC_RULE_SUBNET6, true, (firc_id_t){{2}}));
+    firc_group_t g = {.id = {{7, 7, 7, 7}}, .name = "oomrs", .iface = "lo", .enable = true, .lists = lists, .n_lists = 1};
+    firc_ruleset_deps_t deps = {.ipt4 = ipt4, .ipt6 = ipt6, .rtnl = rtnl, .chain_prefix = "FIRC_", .start_idx = 100};
+    firc_ruleset_t *rs = firc_ruleset_new(&g, &deps);
+    ASSERT(rs != NULL);
+    const char *step = NULL;
+    ASSERT_EQ(FIRC_OK, firc_ruleset_enable(rs, &step));
+    firc_nf_print_t rp4 = firc_ruleset_bare_print(rs, 4);
+    firc_nf_print_t rp6 = firc_ruleset_bare_print(rs, 6);
+
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push(&list.rules, "10.9.0.0/16", FIRC_RULE_SUBNET, true, (firc_id_t){{3}}));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_spec(&list.rules, "10.8.0.0/16", FIRC_RULE_SUBNET, true, (firc_id_t){{4}}, "tcp", "443"));
+    ASSERT_EQ(FIRC_OK, firc_sub_rules_push_spec(&list.rules, "fd00::/8", FIRC_RULE_SUBNET6, true, (firc_id_t){{5}}, "udp", "53"));
+
+    failed = 0;
+    for (long at = 0;; at++) {
+        bool ch = true;
+        arm(at);
+        firc_err_t err = firc_ruleset_sync(rs, &ch);
+        disarm();
+        if (err == FIRC_OK) {
+            ASSERT(ch);
+            ASSERT_EQ_FMT((size_t)2, firc_ruleset_bare_print(rs, 4).n, "%zu");
+            break;
+        }
+        ASSERT_EQ(FIRC_ERR_NOMEM, err);
+        ASSERT(!ch);
+        ASSERT(firc_ruleset_bare_print(rs, 4).hash == rp4.hash);
+        ASSERT(firc_ruleset_bare_print(rs, 6).hash == rp6.hash);
+        failed++;
+        ASSERT(at < 64);
+    }
+    ASSERT(failed >= 5);
+
+    ASSERT_EQ(FIRC_OK, firc_ruleset_disable(rs));
+    firc_ruleset_free(rs);
+    firc_sub_rules_free(&list.rules);
+    firc_rtnl_close(rtnl);
+    fake_rtnl_stop(kernel);
+    firc_ipt_free(ipt4);
+    firc_ipt_free(ipt6);
+    PASS();
+}
+
 GREATEST_MAIN_DEFS();
 
 int main(int argc, char **argv) {
@@ -1038,5 +1268,8 @@ int main(int argc, char **argv) {
     RUN_TEST(a_failed_map_or_close_set_leaves_the_commands_as_they_were);
     RUN_TEST(a_flush_that_cannot_be_queued_closes_at_once);
     RUN_TEST(adding_many_wildcards_reallocates_logarithmically);
+    RUN_TEST(syncing_many_bare_subnets_is_compact_and_avoids_linear_reallocs);
+    RUN_TEST(pushing_many_subnets_grows_geometrically);
+    RUN_TEST(split_subnets_and_ruleset_sync_are_atomic_on_every_oom);
     GREATEST_MAIN_END();
 }

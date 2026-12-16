@@ -89,6 +89,43 @@ uint32_t firc_ipset_to_link_mark_field(const firc_ipset_to_link_t *l);
 
 bool firc_ipset_to_link_has_iface_route(const firc_ipset_to_link_t *l, int family);
 
+/* Compact bare CIDR records: byte-aligned, no padding, sorted/hashed directly by (cidr, addr). */
+typedef struct firc_nf_bare4 {
+    uint8_t cidr;
+    uint8_t addr[4];
+} firc_nf_bare4_t;
+
+typedef struct firc_nf_bare6 {
+    uint8_t cidr;
+    uint8_t addr[16];
+} firc_nf_bare6_t;
+
+_Static_assert(sizeof(firc_nf_bare4_t) == 5, "bare IPv4 subnet is five bytes");
+_Static_assert(sizeof(firc_nf_bare6_t) == 17, "bare IPv6 subnet is seventeen bytes");
+_Static_assert(_Alignof(firc_nf_bare4_t) == 1, "bare IPv4 subnet is byte-aligned");
+_Static_assert(_Alignof(firc_nf_bare6_t) == 1, "bare IPv6 subnet is byte-aligned");
+
+/* Split storage: bare CIDRs live in 5/17 B arrays; non-bare (proto, ports, or /0) keep full records. */
+typedef struct firc_nf_subnets {
+    firc_nf_bare4_t *bare4;
+    size_t n_bare4;
+    size_t cap_bare4;
+    firc_nf_bare6_t *bare6;
+    size_t n_bare6;
+    size_t cap_bare6;
+    firc_ipv4_subnet_t *full4;
+    size_t n_full4;
+    size_t cap_full4;
+    firc_ipv6_subnet_t *full6;
+    size_t n_full6;
+    size_t cap_full6;
+} firc_nf_subnets_t;
+
+void firc_nf_subnets_clear(firc_nf_subnets_t *s);
+firc_err_t firc_nf_subnets_reserve(firc_nf_subnets_t *s, size_t bare4, size_t full4, size_t bare6, size_t full6);
+firc_err_t firc_nf_subnets_push4(firc_nf_subnets_t *s, const firc_ipv4_subnet_t *sub);
+firc_err_t firc_nf_subnets_push6(firc_nf_subnets_t *s, const firc_ipv6_subnet_t *sub);
+
 /* Takes a copy of the subnet rules; call under the netfilter lock. *changed is nullable. */
 firc_err_t firc_ipset_to_link_set_subnets(firc_ipset_to_link_t *l, const firc_ipv4_subnet_t *v4,
                                           size_t n4, const firc_ipv6_subnet_t *v6, size_t n6,
@@ -97,6 +134,9 @@ firc_err_t firc_ipset_to_link_set_subnets(firc_ipset_to_link_t *l, const firc_ip
 firc_err_t firc_ipset_to_link_take_subnets(firc_ipset_to_link_t *l, firc_ipv4_subnet_t **v4,
                                            size_t n4, firc_ipv6_subnet_t **v6, size_t n6,
                                            bool *changed);
+
+/* Zero-copy transfer of split arrays; on no-change or failure *s stays owned by the caller. */
+firc_err_t firc_ipset_to_link_take_split(firc_ipset_to_link_t *l, firc_nf_subnets_t *s, bool *changed);
 
 typedef struct firc_nf_prefix {
     uint8_t family;
